@@ -53,7 +53,23 @@ def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
         chunks = document_indexer.chunk_markdown(md_path, source_name=path.name)
         total += document_indexer._index_chunks(chunks, config.COLLECTION_TENDER)
         texts.append(md_path.read_text(encoding="utf-8"))
-    return total, "\n\n".join(texts), document_indexer.pop_warnings()
+    combined = "\n\n".join(texts)
+    # пази се на диск → tender-ът оцелява рестарт на приложението
+    tender_text_path().write_text(combined, encoding="utf-8")
+    return total, combined, document_indexer.pop_warnings()
+
+
+def tender_text_path() -> Path:
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return config.PROCESSED_DIR / "_current_tender.txt"
+
+
+def load_tender_text() -> str | None:
+    """Възстановява текста на текущата поръчка след рестарт (ако има)."""
+    path = tender_text_path()
+    if path.exists():
+        return path.read_text(encoding="utf-8")
+    return None
 
 
 def index_schedule(paths: list[Path]) -> tuple[int, list[str]]:

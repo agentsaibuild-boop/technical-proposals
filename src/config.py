@@ -22,7 +22,7 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
 WRITER_MAX_TOKENS = 8000
-PLANNER_MAX_TOKENS = 8000
+PLANNER_MAX_TOKENS = 16000
 REVIEWER_MAX_TOKENS = 2000
 
 # ~символа на страница A4 официален текст
@@ -32,7 +32,9 @@ CHARS_PER_PAGE = 3000
 MAX_REVISION_ROUNDS = 2
 
 # Максимум символи тръжна документация, подавани на planner-а наведнъж
-PLANNER_CONTEXT_CHARS = 120_000
+# (~150-180k токена при 300k; струва ~$0.5-0.6 на plan заявка, но покрива
+# много по-голяма част от документацията)
+PLANNER_CONTEXT_CHARS = 300_000
 
 # Минимална similarity оценка за retrieval резултат (cosine: 1 - distance)
 MIN_RETRIEVAL_SCORE = 0.25

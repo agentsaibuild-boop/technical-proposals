@@ -27,10 +27,20 @@ st.caption("Anti-халюцинационен агент с RAG върху ми�
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-    st.session_state.tender_text = None
+    # tender-ът се възстановява от диска — рестарт не изисква повторно качване
+    st.session_state.tender_text = chat_handler.load_tender_text()
     st.session_state.plan = None
     st.session_state.reports = None
     st.session_state.export_path = None
+    if st.session_state.tender_text:
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": (
+                "Възстанових индексираната тръжна документация от предишната "
+                f"сесия ({len(st.session_state.tender_text):,} символа). Можеш "
+                "директно да генерираш план или да качиш нова поръчка."
+            ),
+        })
 
 
 def say(role: str, content: str) -> None:

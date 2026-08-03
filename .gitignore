@@ -21,6 +21,8 @@ env/
 archive/
 processed/
 chroma_db/
+uploads/
+output/
 *.docx.cache
 
 # IDE

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
-from . import config
+from . import anthropic_client, config
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -24,17 +27,59 @@ PLANNER_SYSTEM_PROMPT = """Ти си експерт по строителни т
 2. За всеки раздел посочи: заглавие, кратък brief (2-3 изречения), целеви брой страници, какви източници са нужни
 3. Общо ~80 страници. Раздели колкото са нужни (обикновено 25-40)
 4. НЕ измисляй раздели, които не са изискани от тръжната документация
-5. Резултат: JSON масив от Section обекти
+5. Отговори САМО с JSON масив, без друг текст. Всеки елемент е обект с точно тези ключове:
+   {"index": <int, от 1>, "title": "<заглавие>", "brief": "<2-3 изречения>",
+    "target_pages": <float>, "required_sources": ["offers"|"regulations"|"tender"|"schedule", ...]}
 """
 
 
-def plan_proposal(tender_summary: str) -> list[Section]:
+def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Section]:
     """Генерира план за предложение въз основа на тръжна документация.
 
     Args:
-        tender_summary: Кратко резюме на тръжната документация (от RAG)
+        tender_summary: Текст/резюме на тръжната документация
+        feedback: Опционална обратна връзка от потребителя за преработка на плана
 
     Returns:
         Списък от Section обекти, в реда на писане
     """
-    raise NotImplementedError("TODO: Anthropic call + JSON parsing")
+    if len(tender_summary) > config.PLANNER_CONTEXT_CHARS:
+        log.warning(
+            "Тръжната документация е %d символа — подавам първите %d",
+            len(tender_summary),
+            config.PLANNER_CONTEXT_CHARS,
+        )
+        tender_summary = tender_summary[: config.PLANNER_CONTEXT_CHARS]
+
+    user_parts = [
+        "ТРЪЖНА ДОКУМЕНТАЦИЯ:\n\n",
+        tender_summary,
+        "\n\nГенерирай плана като JSON масив.",
+    ]
+    if feedback:
+        user_parts.append(
+            f"\n\nОБРАТНА ВРЪЗКА ОТ ПОТРЕБИТЕЛЯ (задължително я отрази):\n{feedback}"
+        )
+
+    raw = anthropic_client.complete(
+        system=PLANNER_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": "".join(user_parts)}],
+        max_tokens=config.PLANNER_MAX_TOKENS,
+        temperature=0.2,
+    )
+
+    items = anthropic_client.extract_json_array(raw)
+    sections: list[Section] = []
+    for i, item in enumerate(items, start=1):
+        sections.append(
+            Section(
+                index=int(item.get("index", i)),
+                title=str(item.get("title", f"Раздел {i}")).strip(),
+                brief=str(item.get("brief", "")).strip(),
+                target_pages=float(item.get("target_pages", 2)),
+                required_sources=list(item.get("required_sources", [])),
+            )
+        )
+    log.info("План: %d раздела, общо %.0f страници",
+             len(sections), sum(s.target_pages for s in sections))
+    return sections

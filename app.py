@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import logging
 
+import pandas as pd
 import streamlit as st
 
-from src import config
+from src import chat_handler, config
 
+logging.basicConfig(level=logging.INFO)
 
 st.set_page_config(
     page_title="Технически предложения — ЦАИС",
@@ -19,6 +21,26 @@ st.title("📝 Технически предложения за ЦАИС")
 st.caption("Anti-халюцинационен агент с RAG върху минали оферти")
 
 
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+    st.session_state.tender_text = None
+    st.session_state.plan = None
+    st.session_state.reports = None
+    st.session_state.export_path = None
+
+
+def say(role: str, content: str) -> None:
+    st.session_state.messages.append({"role": role, "content": content})
+
+
+# ---------------------------------------------------------------------------
+# Sidebar — входни данни и индексиране
+# ---------------------------------------------------------------------------
+
 with st.sidebar:
     st.header("⚙️ Входни данни")
 
@@ -29,6 +51,20 @@ with st.sidebar:
         accept_multiple_files=True,
         key="tender",
     )
+    if st.button("📥 Индексирай тръжната док.", use_container_width=True,
+                 disabled=not tender_files):
+        with st.spinner("Конвертиране и индексиране..."):
+            try:
+                paths = chat_handler.save_uploads(tender_files, "tender")
+                n, text = chat_handler.index_tender(paths)
+                st.session_state.tender_text = text
+                st.session_state.plan = None
+                st.session_state.reports = None
+                say("assistant", f"Тръжната документация е индексирана ({n} чанка, "
+                                 f"{len(paths)} файла). Можеш да генерираш план.")
+                st.success(f"{n} чанка индексирани")
+            except Exception as exc:
+                st.error(f"Грешка: {exc}")
 
     st.subheader("2. Линеен график")
     schedule_files = st.file_uploader(
@@ -37,48 +73,188 @@ with st.sidebar:
         accept_multiple_files=True,
         key="schedule",
     )
+    if st.button("📥 Индексирай графика", use_container_width=True,
+                 disabled=not schedule_files):
+        with st.spinner("Индексиране на графика..."):
+            try:
+                paths = chat_handler.save_uploads(schedule_files, "schedule")
+                n = chat_handler.index_schedule(paths)
+                st.success(f"{n} чанка индексирани")
+            except Exception as exc:
+                st.error(f"Грешка: {exc}")
 
     st.subheader("3. Архив минали оферти")
     st.text(f"От: {config.ARCHIVE_DIR}")
     if config.ARCHIVE_DIR.exists():
-        offer_count = len(list(config.ARCHIVE_DIR.glob("*.pdf"))) + len(
-            list(config.ARCHIVE_DIR.glob("*.docx"))
+        offer_count = sum(
+            1 for p in config.ARCHIVE_DIR.rglob("*")
+            if p.suffix.lower() in (".pdf", ".docx")
         )
-        st.metric("Оферти в индекс", offer_count)
+        st.metric("Оферти в архива", offer_count)
 
     st.subheader("4. Нормативи")
     st.text(f"От: {config.KNOWLEDGE_DIR}")
 
     st.divider()
-    if st.button("🔄 Преиндексирай ChromaDB", use_container_width=True):
-        st.info("TODO: document_indexer.index_documents()")
+    if st.button("🔄 Преиндексирай архив + нормативи", use_container_width=True):
+        with st.spinner("Индексиране (при първо пускане тегли embedding модел)..."):
+            try:
+                n_offers = chat_handler.reindex_archive()
+                n_regs = chat_handler.reindex_knowledge()
+                st.success(f"Оферти: {n_offers} чанка · Нормативи: {n_regs} чанка")
+            except Exception as exc:
+                st.error(f"Грешка: {exc}")
 
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-    st.session_state.plan = None
-    st.session_state.written_sections = []
+# ---------------------------------------------------------------------------
+# Работен процес — план → писане → експорт
+# ---------------------------------------------------------------------------
+
+col_plan, col_write, col_export = st.columns(3)
+
+with col_plan:
+    if st.button("📋 Генерирай план", use_container_width=True,
+                 disabled=st.session_state.tender_text is None):
+        with st.spinner("Планиране на разделите..."):
+            try:
+                plan = chat_handler.generate_plan(st.session_state.tender_text)
+                st.session_state.plan = plan
+                st.session_state.reports = None
+                total_pages = sum(s.target_pages for s in plan)
+                say("assistant",
+                    f"Готов план: **{len(plan)} раздела**, ~{total_pages:.0f} страници. "
+                    "Прегледай таблицата. Ако искаш промени — напиши ги в чата и ще "
+                    "прегенерирам плана. Ако е ОК — натисни „Напиши разделите“.")
+            except Exception as exc:
+                st.error(f"Грешка при планиране: {exc}")
+
+with col_write:
+    if st.button("✍️ Напиши разделите", use_container_width=True,
+                 disabled=st.session_state.plan is None):
+        plan = st.session_state.plan
+        progress = st.progress(0.0)
+        status = st.empty()
+
+        def _cb(done: int, total: int, title: str) -> None:
+            progress.progress(done / total if total else 1.0)
+            status.caption(f"{done}/{total} · {title}")
+
+        try:
+            reports = chat_handler.write_full_proposal(plan, progress_cb=_cb)
+            st.session_state.reports = reports
+            unresolved = sum(len(r.issues) for r in reports)
+            placeholders = sum(r.written.placeholder_count for r in reports)
+            say("assistant",
+                f"Написани са {len(reports)} раздела. "
+                f"Неразрешени проблема с цитати: {unresolved}. "
+                f"Плейсхолдери {config.CITATION_PLACEHOLDER}: {placeholders}. "
+                "Можеш да експортираш DOCX.")
+        except Exception as exc:
+            st.error(f"Грешка при писане: {exc}")
+
+with col_export:
+    if st.button("📄 Експорт DOCX", use_container_width=True,
+                 disabled=st.session_state.reports is None):
+        try:
+            path = chat_handler.export(st.session_state.reports)
+            st.session_state.export_path = path
+            say("assistant", f"Документът е готов: `{path.name}`")
+        except Exception as exc:
+            st.error(f"Грешка при експорт: {exc}")
+
+if st.session_state.export_path:
+    with open(st.session_state.export_path, "rb") as fh:
+        st.download_button(
+            "⬇️ Свали техническото предложение",
+            data=fh.read(),
+            file_name=st.session_state.export_path.name,
+            mime="application/vnd.openxmlformats-officedocument"
+                 ".wordprocessingml.document",
+        )
+
+
+# ---------------------------------------------------------------------------
+# План — таблица
+# ---------------------------------------------------------------------------
+
+if st.session_state.plan:
+    with st.expander("📋 План на предложението", expanded=True):
+        df = pd.DataFrame(
+            [
+                {
+                    "№": s.index,
+                    "Раздел": s.title,
+                    "Brief": s.brief,
+                    "Стр.": s.target_pages,
+                    "Източници": ", ".join(s.required_sources),
+                }
+                for s in st.session_state.plan
+            ]
+        )
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Прогрес и резултати
+# ---------------------------------------------------------------------------
+
+with st.expander("📊 Прогрес", expanded=False):
+    if st.session_state.plan:
+        total = len(st.session_state.plan)
+        done = len(st.session_state.reports or [])
+        st.progress(done / total if total else 0)
+        st.caption(f"{done}/{total} раздела готови")
+    else:
+        st.caption("Качи тръжна документация и започни планирането")
+
+if st.session_state.reports:
+    with st.expander("📑 Написани раздели", expanded=False):
+        for report in st.session_state.reports:
+            written = report.written
+            flags = []
+            if report.issues:
+                flags.append(f"⚠️ {len(report.issues)} нецитирани")
+            if written.placeholder_count:
+                flags.append(f"🔎 {written.placeholder_count} за проверка")
+            suffix = f" ({', '.join(flags)})" if flags else " ✅"
+            st.markdown(f"**{written.section.index}. {written.section.title}**{suffix}")
+            with st.container(border=True):
+                st.markdown(written.text)
+
+
+# ---------------------------------------------------------------------------
+# Чат
+# ---------------------------------------------------------------------------
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
 if prompt := st.chat_input("Питай или дай инструкция..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    say("user", prompt)
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        response = "TODO: chat_handler.process(prompt)"
+        if st.session_state.plan and st.session_state.reports is None:
+            # feedback по плана → прегенериране
+            with st.spinner("Прегенериране на плана с твоята обратна връзка..."):
+                try:
+                    plan = chat_handler.generate_plan(
+                        st.session_state.tender_text, feedback=prompt
+                    )
+                    st.session_state.plan = plan
+                    response = (f"Планът е обновен: {len(plan)} раздела, "
+                                f"~{sum(s.target_pages for s in plan):.0f} страници.")
+                except Exception as exc:
+                    response = f"Грешка при прегенериране: {exc}"
+        elif st.session_state.tender_text is None:
+            response = ("Първо качи тръжната документация в страничния панел и "
+                        "натисни „Индексирай тръжната док.“ После генерирай план.")
+        else:
+            response = ("Работният процес е: 📋 план → ✍️ писане → 📄 експорт. "
+                        "Обратна връзка по плана можеш да дадеш тук в чата, преди "
+                        "да започне писането.")
         st.markdown(response)
-        st.session_state.messages.append({"role": "assistant", "content": response})
-
-
-with st.expander("📊 Прогрес"):
-    if st.session_state.plan:
-        total = len(st.session_state.plan)
-        done = len(st.session_state.written_sections)
-        st.progress(done / total if total else 0)
-        st.caption(f"{done}/{total} раздела готови")
-    else:
-        st.caption("Качи тръжна документация и започни планирането")
+        say("assistant", response)
+        st.rerun()

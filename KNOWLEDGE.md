@@ -115,26 +115,42 @@ technical-proposals/
 
 ## Git репо
 
-- Local: `/home/nikolay-zarov/technical-proposals/`
+- Local (Windows): `C:\Users\Admin\Desktop\technical proposals\technical-proposals\`
 - Remote: `https://github.com/agentsaibuild-boop/technical-proposals.git`
 - Branch: `main`
 - `archive/` (стари оферти) — gitignored (чувствителни данни)
 - `processed/` (генерирани Markdown файлове) — gitignored (regen-able)
 - `.env` — gitignored (API keys)
 
+## Забележка: самостоятелен preprocessor
+
+Оригиналният план предвиждаше преизползване на `ai-agent/rag/preprocessor`
+(Linux машина). На Windows машината той не е наличен, затова `document_indexer.py`
+е самостоятелна имплементация: PyMuPDF (PDF, с маркери `<!-- стр. N -->` за
+цитати по страници), python-docx (DOCX), openpyxl (XLSX → таблици за графици/КСС).
+
 ## TODO checkpoints
 
-- [ ] requirements.txt
-- [ ] .gitignore
-- [ ] src/ скелет с stubs
-- [ ] document_indexer през rag/preprocessor
-- [ ] ChromaDB setup
-- [ ] section_planner с тръжен PDF
-- [ ] proposal_writer loop
-- [ ] citation_checker
-- [ ] export_docx
-- [ ] Streamlit chat UI
-- [ ] First end-to-end test с 1 тръжна процедура
+- [x] requirements.txt
+- [x] .gitignore
+- [x] src/ скелет с stubs
+- [x] document_indexer (самостоятелен: PyMuPDF/python-docx/openpyxl)
+- [x] ChromaDB setup (PersistentClient, cosine, multilingual embeddings)
+- [x] section_planner с тръжен PDF
+- [x] proposal_writer loop (retrieve → write → review → revise ×2)
+- [x] citation_checker
+- [x] export_docx
+- [x] Streamlit chat UI (план → писане → експорт + чат-feedback по плана)
+- [x] archive/ попълнен с 11 минали предложения (2023–2025)
+- [ ] knowledge/ попълване с нормативи (ЗУТ, Наредба №2, БДС...)
+- [ ] First end-to-end test с 1 тръжна процедура (нужен ANTHROPIC_API_KEY в .env)
+
+## Стартиране (Windows)
+
+```
+cd "C:\Users\Admin\Desktop\technical proposals\technical-proposals"
+.venv\Scripts\streamlit run app.py
+```
 
 ## Важни правила (от потребителя)
 
@@ -144,4 +160,4 @@ technical-proposals/
 - **20-те оферти са референция за стил/качество** — агентът ги имитира, не ги копира
 
 ## Версия
-0.1.0 (skeleton phase)
+0.2.0 (пълна имплементация; чака end-to-end тест с реална поръчка)

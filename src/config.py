@@ -15,13 +15,24 @@ ARCHIVE_DIR = ROOT / "archive"
 PROCESSED_DIR = ROOT / "processed"
 KNOWLEDGE_DIR = ROOT / "knowledge"
 CHROMA_DIR = ROOT / "chroma_db"
+UPLOADS_DIR = ROOT / "uploads"
+OUTPUT_DIR = ROOT / "output"
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
 WRITER_MAX_TOKENS = 8000
-PLANNER_MAX_TOKENS = 4000
+PLANNER_MAX_TOKENS = 8000
 REVIEWER_MAX_TOKENS = 2000
+
+# ~символа на страница A4 официален текст
+CHARS_PER_PAGE = 3000
+
+# Максимум ревизии на раздел при проблеми с цитати
+MAX_REVISION_ROUNDS = 2
+
+# Максимум символи тръжна документация, подавани на planner-а наведнъж
+PLANNER_CONTEXT_CHARS = 120_000
 
 EMBEDDING_MODEL = "paraphrase-multilingual-mpnet-base-v2"
 

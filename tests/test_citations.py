@@ -87,3 +87,42 @@ def test_no_retrieved_sources_rejects_all_citations():
     assert len(issues) == 1
     clean, replaced = sanitize_citations(text, {})
     assert replaced == 1
+
+
+# --- имена на файлове със запетаи (реални имена от ЦАИС) --------------------
+
+_LONG = ("Приложение_Предложение за проектиране и строителство, вкл. Социални "
+         "и екологични аспекти_24cbde2e.pdf")
+
+
+def _retrieved_comma():
+    return {
+        "tender": [
+            RetrievedChunk(text="Срокът е 180 дни.", source=_LONG, page=7, score=0.9),
+        ],
+    }
+
+
+def test_comma_in_filename_valid_citation_passes():
+    text = f"Срокът е 180 дни [източник: {_LONG}, стр. 7]."
+    assert validate_citations(text, _retrieved_comma()) == []
+
+
+def test_comma_in_filename_fake_page_rejected():
+    text = f"Срокът е 90 дни [източник: {_LONG}, стр. 999]."
+    issues = validate_citations(text, _retrieved_comma())
+    assert len(issues) == 1
+
+
+def test_comma_in_filename_fake_source_rejected():
+    text = ("Факт [източник: Измислен документ, с уточнение, стр. 3].")
+    issues = validate_citations(text, _retrieved_comma())
+    assert len(issues) == 1
+    clean, replaced = sanitize_citations(text, _retrieved_comma())
+    assert replaced == 1
+    assert config.CITATION_PLACEHOLDER in clean
+
+
+def test_comma_in_filename_citation_without_page():
+    text = f"Общ ангажимент [източник: {_LONG}]."
+    assert validate_citations(text, _retrieved_comma()) == []

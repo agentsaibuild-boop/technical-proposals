@@ -22,10 +22,9 @@ from .rag_retriever import RetrievedChunk
 
 log = logging.getLogger(__name__)
 
-# [източник: файл] или [източник: файл, стр. N]
-CITATION_RE = re.compile(
-    r"\[източник:\s*([^,\]]+?)\s*(?:,\s*стр\.\s*(\d+))?\s*\]"
-)
+# [източник: файл] или [източник: файл, стр. N] — споделен с proposal_writer;
+# имената на файлове могат да съдържат запетаи (реални имена от ЦАИС)
+from .proposal_writer import CITATION_RE  # noqa: E402  (след другите импорти)
 
 REVIEWER_SYSTEM_PROMPT = """Ти си независим reviewer на технически предложения.
 Получаваш ТЕКСТ и списък ИЗТОЧНИЦИ (точните откъси, подадени на писаря).

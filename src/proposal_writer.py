@@ -12,7 +12,11 @@ from .rag_retriever import RetrievedChunk
 
 log = logging.getLogger(__name__)
 
-CITATION_RE = re.compile(r"\[източник:\s*([^,\]]+)(?:,[^\]]*)?\]")
+# Името на файла може да съдържа запетаи (реални имена от ЦАИС) — lazy match
+# до опционалното ", стр. N" в края. Споделя се с citation_checker.
+CITATION_RE = re.compile(
+    r"\[източник:\s*([^\]]+?)\s*(?:,\s*стр\.\s*(\d+))?\s*\]"
+)
 
 WRITER_SYSTEM_PROMPT = f"""Ти си експерт писар на технически предложения за строителни поръчки в България.
 
@@ -110,7 +114,7 @@ def write_section(
         temperature=0.3,
     ).strip()
 
-    sources_used = sorted({m.strip() for m in CITATION_RE.findall(text)})
+    sources_used = sorted({m.group(1).strip() for m in CITATION_RE.finditer(text)})
     placeholder_count = text.count(config.CITATION_PLACEHOLDER)
     log.info(
         "Раздел %d: %d символа, %d източника, %d плейсхолдера",

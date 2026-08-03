@@ -68,6 +68,10 @@ def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Sect
         temperature=0.2,
     )
 
+    # суровият отговор се пази — при проблем с парсването се дебъгва без нов API call
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    (config.PROCESSED_DIR / "_plan_raw.txt").write_text(raw, encoding="utf-8")
+
     items = anthropic_client.extract_json_array(raw)
     sections: list[Section] = []
     for i, item in enumerate(items, start=1):

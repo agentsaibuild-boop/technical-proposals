@@ -7,7 +7,7 @@ import logging
 import pandas as pd
 import streamlit as st
 
-from src import chat_handler, config
+from src import anthropic_client, chat_handler, config
 
 logging.basicConfig(level=logging.INFO)
 
@@ -37,6 +37,11 @@ def say(role: str, content: str) -> None:
     st.session_state.messages.append({"role": role, "content": content})
 
 
+def show_warnings(warnings: list[str]) -> None:
+    for w in warnings:
+        st.warning(w)
+
+
 # ---------------------------------------------------------------------------
 # Sidebar — входни данни и индексиране
 # ---------------------------------------------------------------------------
@@ -56,10 +61,11 @@ with st.sidebar:
         with st.spinner("Конвертиране и индексиране..."):
             try:
                 paths = chat_handler.save_uploads(tender_files, "tender")
-                n, text = chat_handler.index_tender(paths)
+                n, text, warnings = chat_handler.index_tender(paths)
                 st.session_state.tender_text = text
                 st.session_state.plan = None
                 st.session_state.reports = None
+                show_warnings(warnings)
                 say("assistant", f"Тръжната документация е индексирана ({n} чанка, "
                                  f"{len(paths)} файла). Можеш да генерираш план.")
                 st.success(f"{n} чанка индексирани")
@@ -78,7 +84,8 @@ with st.sidebar:
         with st.spinner("Индексиране на графика..."):
             try:
                 paths = chat_handler.save_uploads(schedule_files, "schedule")
-                n = chat_handler.index_schedule(paths)
+                n, warnings = chat_handler.index_schedule(paths)
+                show_warnings(warnings)
                 st.success(f"{n} чанка индексирани")
             except Exception as exc:
                 st.error(f"Грешка: {exc}")
@@ -99,11 +106,19 @@ with st.sidebar:
     if st.button("🔄 Преиндексирай архив + нормативи", use_container_width=True):
         with st.spinner("Индексиране (при първо пускане тегли embedding модел)..."):
             try:
-                n_offers = chat_handler.reindex_archive()
-                n_regs = chat_handler.reindex_knowledge()
+                n_offers, w1 = chat_handler.reindex_archive()
+                n_regs, w2 = chat_handler.reindex_knowledge()
+                show_warnings(w1 + w2)
                 st.success(f"Оферти: {n_offers} чанка · Нормативи: {n_regs} чанка")
             except Exception as exc:
                 st.error(f"Грешка: {exc}")
+
+    st.divider()
+    st.caption(
+        f"💰 API тази сесия: {anthropic_client.usage['calls']} заявки · "
+        f"~${anthropic_client.estimated_cost():.2f} "
+        f"(лимит ${config.MAX_BUDGET_USD:.0f})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -115,9 +130,16 @@ col_plan, col_write, col_export = st.columns(3)
 with col_plan:
     if st.button("📋 Генерирай план", use_container_width=True,
                  disabled=st.session_state.tender_text is None):
+        tender_text = st.session_state.tender_text
+        if len(tender_text) > config.PLANNER_CONTEXT_CHARS:
+            st.warning(
+                f"Тръжната документация е {len(tender_text):,} символа — планерът "
+                f"вижда първите {config.PLANNER_CONTEXT_CHARS:,}. Провери дали "
+                "планът покрива всички изисквания, вкл. от края на документите."
+            )
         with st.spinner("Планиране на разделите..."):
             try:
-                plan = chat_handler.generate_plan(st.session_state.tender_text)
+                plan = chat_handler.generate_plan(tender_text)
                 st.session_state.plan = plan
                 st.session_state.reports = None
                 total_pages = sum(s.target_pages for s in plan)
@@ -132,6 +154,10 @@ with col_write:
     if st.button("✍️ Напиши разделите", use_container_width=True,
                  disabled=st.session_state.plan is None):
         plan = st.session_state.plan
+        existing = chat_handler.load_checkpoints(plan)
+        if existing:
+            st.info(f"Продължаване: {len(existing)} раздела вече са готови "
+                    "(checkpoint) и няма да се плащат повторно.")
         progress = st.progress(0.0)
         status = st.empty()
 
@@ -140,21 +166,30 @@ with col_write:
             status.caption(f"{done}/{total} · {title}")
 
         try:
-            reports = chat_handler.write_full_proposal(plan, progress_cb=_cb)
+            reports, stop_message = chat_handler.write_full_proposal(
+                plan, progress_cb=_cb, resume=True
+            )
             st.session_state.reports = reports
-            unresolved = sum(len(r.issues) for r in reports)
+            unverified = sum(1 for r in reports if not r.verified)
             placeholders = sum(r.written.placeholder_count for r in reports)
-            say("assistant",
-                f"Написани са {len(reports)} раздела. "
-                f"Неразрешени проблема с цитати: {unresolved}. "
-                f"Плейсхолдери {config.CITATION_PLACEHOLDER}: {placeholders}. "
-                "Можеш да експортираш DOCX.")
+            if stop_message:
+                st.warning(f"Писането е спряно преждевременно: {stop_message}")
+                say("assistant",
+                    f"Написани са {len(reports)}/{len(plan)} раздела, после процесът "
+                    f"спря: {stop_message} Готовите раздели са запазени — при "
+                    "следващо натискане на „Напиши разделите“ продължавам от тук.")
+            else:
+                say("assistant",
+                    f"Написани са {len(reports)} раздела. "
+                    f"Неверифицирани раздела: {unverified}. "
+                    f"Плейсхолдери {config.CITATION_PLACEHOLDER}: {placeholders}. "
+                    "Можеш да експортираш DOCX.")
         except Exception as exc:
             st.error(f"Грешка при писане: {exc}")
 
 with col_export:
     if st.button("📄 Експорт DOCX", use_container_width=True,
-                 disabled=st.session_state.reports is None):
+                 disabled=not st.session_state.reports):
         try:
             path = chat_handler.export(st.session_state.reports)
             st.session_state.export_path = path
@@ -213,10 +248,12 @@ if st.session_state.reports:
             written = report.written
             flags = []
             if report.issues:
-                flags.append(f"⚠️ {len(report.issues)} нецитирани")
+                flags.append(f"⚠️ {len(report.issues)} проблема")
+            if report.sanitized_citations:
+                flags.append(f"🚫 {report.sanitized_citations} отхвърлени цитата")
             if written.placeholder_count:
                 flags.append(f"🔎 {written.placeholder_count} за проверка")
-            suffix = f" ({', '.join(flags)})" if flags else " ✅"
+            suffix = f" ({', '.join(flags)})" if flags else " ✅ верифициран"
             st.markdown(f"**{written.section.index}. {written.section.title}**{suffix}")
             with st.container(border=True):
                 st.markdown(written.text)

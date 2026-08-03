@@ -31,6 +31,17 @@ class DocChunk:
     page: int | None
 
 
+# Предупреждения от последните конвертирания (напр. сканирани PDF-и)
+_warnings: list[str] = []
+
+
+def pop_warnings() -> list[str]:
+    """Връща и изчиства натрупаните предупреждения (за показване в UI)."""
+    global _warnings
+    out, _warnings = _warnings, []
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Конвертиране към Markdown
 # ---------------------------------------------------------------------------
@@ -45,13 +56,31 @@ def pdf_to_markdown(pdf_path: Path, output_dir: Path | None = None) -> Path:
     out_path = output_dir / f"{pdf_path.stem}.md"
 
     parts: list[str] = [f"# {pdf_path.stem}\n"]
+    total_pages = 0
+    empty_pages = 0
+    total_chars = 0
     with fitz.open(pdf_path) as doc:
         for page_num, page in enumerate(doc, start=1):
+            total_pages += 1
             text = page.get_text("text").strip()
             if not text:
+                empty_pages += 1
                 continue
+            total_chars += len(text)
             parts.append(f"\n<!-- стр. {page_num} -->\n")
             parts.append(text)
+
+    # Guard срещу сканирани PDF-и: почти няма текстов слой → писане на сляпо
+    avg_chars = total_chars / max(total_pages - empty_pages, 1)
+    if total_pages and (
+        empty_pages > total_pages / 2
+        or avg_chars < config.SCANNED_PDF_MIN_CHARS_PER_PAGE
+    ):
+        _warnings.append(
+            f"⚠️ „{pdf_path.name}“: {empty_pages}/{total_pages} празни страници, "
+            f"~{avg_chars:.0f} символа/стр. — вероятно е СКАНИРАН PDF без текстов "
+            "слой. Индексиран е само наличният текст; за пълно покритие е нужен OCR."
+        )
 
     out_path.write_text("\n".join(parts), encoding="utf-8")
     log.info("PDF → MD: %s (%d байта)", out_path.name, out_path.stat().st_size)

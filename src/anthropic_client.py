@@ -1,4 +1,4 @@
-"""Anthropic API wrapper — централизиран клиент + JSON помощници.
+"""Anthropic API wrapper — клиент с бюджетен лимит, usage tracking и JSON помощници.
 
 SDK-то само прави retry на 429/5xx (max_retries=2 по подразбиране).
 """
@@ -6,14 +6,34 @@ SDK-то само прави retry на 429/5xx (max_retries=2 по подраз
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from anthropic import Anthropic
 
 from . import config
 
+log = logging.getLogger(__name__)
 
 _client: Anthropic | None = None
+
+# Натрупан usage за процеса (сесията)
+usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+# Метаданни от последния отговор (stop_reason, request id)
+last_meta: dict = {"stop_reason": None, "request_id": None, "truncated": False}
+
+
+class BudgetExceededError(RuntimeError):
+    """Достигнат е MAX_BUDGET_USD — по-нататъшни API заявки са спрени."""
+
+
+def estimated_cost() -> float:
+    """Приблизителна цена (USD) на направените до момента заявки."""
+    return (
+        usage["input_tokens"] / 1_000_000 * config.PRICE_INPUT_PER_MTOK
+        + usage["output_tokens"] / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
+    )
 
 
 def get_client() -> Anthropic:
@@ -31,7 +51,18 @@ def complete(
     max_tokens: int = 4000,
     temperature: float = 0.3,
 ) -> str:
-    """Извиква Anthropic API и връща текстовия отговор."""
+    """Извиква Anthropic API и връща текстовия отговор.
+
+    Raises:
+        BudgetExceededError: при достигнат MAX_BUDGET_USD (преди заявката)
+    """
+    cost = estimated_cost()
+    if cost >= config.MAX_BUDGET_USD:
+        raise BudgetExceededError(
+            f"Достигнат бюджетен лимит: ~${cost:.2f} от ${config.MAX_BUDGET_USD:.2f}. "
+            "Увеличи MAX_BUDGET_USD в .env, за да продължиш."
+        )
+
     response = get_client().messages.create(
         model=config.ANTHROPIC_MODEL,
         system=system,
@@ -39,8 +70,26 @@ def complete(
         max_tokens=max_tokens,
         temperature=temperature,
     )
+
+    usage["calls"] += 1
+    usage["input_tokens"] += response.usage.input_tokens
+    usage["output_tokens"] += response.usage.output_tokens
+    last_meta["stop_reason"] = response.stop_reason
+    last_meta["request_id"] = getattr(response, "_request_id", None)
+    last_meta["truncated"] = response.stop_reason == "max_tokens"
+    if last_meta["truncated"]:
+        log.warning(
+            "Отговорът е отрязан по max_tokens=%d (request %s)",
+            max_tokens,
+            last_meta["request_id"],
+        )
+
     return "".join(block.text for block in response.content if hasattr(block, "text"))
 
+
+# ---------------------------------------------------------------------------
+# JSON помощници
+# ---------------------------------------------------------------------------
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
@@ -51,7 +100,7 @@ def _escape_inner_quotes(text: str) -> str:
 
     Моделът често пише български кавички като „дума" — ASCII `"` в средата
     на стринг. Кавичка се счита за терминатор само ако следващият непразен
-    символ е , : } ] или край на текста.
+    символ е : } ] — или запетая, следвана от начало на нов ключ/стойност.
     """
     out: list[str] = []
     in_str = False
@@ -75,7 +124,6 @@ def _escape_inner_quotes(text: str) -> str:
             if j >= n or text[j] in ":}]":
                 terminator = True
             elif text[j] == ",":
-                # запетая след истински терминатор → следва нов ключ/стойност/обект
                 k = j + 1
                 while k < n and text[k] in " \t\r\n":
                     k += 1
@@ -100,11 +148,12 @@ def _truncate_to_complete(text: str) -> str:
     return text[: last + 1] + "]"
 
 
-def extract_json_array(text: str) -> list:
-    """Извлича JSON масив от отговор на модела.
+def extract_json_array_ex(text: str) -> tuple[list, str]:
+    """Извлича JSON масив + метод на извличане.
 
-    Толерира code fences, текст около масива, неескейпнати вътрешни кавички,
-    trailing запетаи и отрязан по max_tokens край.
+    Методи: "clean" (директно), "escaped" (поправени кавички),
+    "trailing" (+ премахнати висящи запетаи), "truncated" (отрязан масив,
+    зарязан до последния завършен обект — НЕПЪЛЕН резултат).
     """
     fenced = _JSON_FENCE_RE.search(text)
     if fenced:
@@ -115,16 +164,23 @@ def extract_json_array(text: str) -> list:
     end = text.rfind("]")
     candidate = text[start : end + 1] if end > start else text[start:]
 
-    for attempt in (
-        candidate,
-        _escape_inner_quotes(candidate),
-        _TRAILING_COMMA_RE.sub(r"\1", _escape_inner_quotes(candidate)),
-        _truncate_to_complete(_escape_inner_quotes(candidate)),
-    ):
+    attempts = [
+        ("clean", candidate),
+        ("escaped", _escape_inner_quotes(candidate)),
+        ("trailing", _TRAILING_COMMA_RE.sub(r"\1", _escape_inner_quotes(candidate))),
+        ("truncated", _truncate_to_complete(_escape_inner_quotes(candidate))),
+    ]
+    for method, attempt in attempts:
         try:
             result = json.loads(attempt)
             if isinstance(result, list):
-                return result
+                return result, method
         except json.JSONDecodeError:
             continue
     raise ValueError(f"Непарсваем JSON масив: {candidate[:300]!r}")
+
+
+def extract_json_array(text: str) -> list:
+    """Извлича JSON масив от отговор на модела (виж extract_json_array_ex)."""
+    result, _ = extract_json_array_ex(text)
+    return result

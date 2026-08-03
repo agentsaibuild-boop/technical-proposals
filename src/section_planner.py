@@ -72,12 +72,27 @@ def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Sect
     config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     (config.PROCESSED_DIR / "_plan_raw.txt").write_text(raw, encoding="utf-8")
 
-    items = anthropic_client.extract_json_array(raw)
+    items, method = anthropic_client.extract_json_array_ex(raw)
+
+    # Sanity checks — отрязан или подозрително къс план НЕ се приема мълчаливо
+    if method == "truncated" or anthropic_client.last_meta.get("truncated"):
+        raise ValueError(
+            f"Планът е отрязан по max_tokens ({len(items)} раздела се парснаха). "
+            "Не се приема непълен план — увеличи PLANNER_MAX_TOKENS в config.py "
+            "и опитай отново."
+        )
+    if len(items) < config.MIN_PLAN_SECTIONS:
+        raise ValueError(
+            f"Планът има само {len(items)} раздела (минимум "
+            f"{config.MIN_PLAN_SECTIONS}) — вероятно е непълен. Суровият отговор "
+            "е в processed/_plan_raw.txt."
+        )
+
     sections: list[Section] = []
     for i, item in enumerate(items, start=1):
         sections.append(
             Section(
-                index=int(item.get("index", i)),
+                index=i,  # преномерация — гарантирано уникални, последователни
                 title=str(item.get("title", f"Раздел {i}")).strip(),
                 brief=str(item.get("brief", "")).strip(),
                 target_pages=float(item.get("target_pages", 2)),

@@ -34,6 +34,25 @@ MAX_REVISION_ROUNDS = 2
 # Максимум символи тръжна документация, подавани на planner-а наведнъж
 PLANNER_CONTEXT_CHARS = 120_000
 
+# Минимална similarity оценка за retrieval резултат (cosine: 1 - distance)
+MIN_RETRIEVAL_SCORE = 0.25
+
+# Минимален брой раздели в приемлив план
+MIN_PLAN_SECTIONS = 8
+
+# Средно символи/страница, под които PDF се счита за вероятно сканиран
+SCANNED_PDF_MIN_CHARS_PER_PAGE = 200
+
+# Цени за claude-sonnet-4-6 (USD за 1M токена)
+PRICE_INPUT_PER_MTOK = 3.0
+PRICE_OUTPUT_PER_MTOK = 15.0
+
+# Твърд лимит на разходите за сесия (USD); при достигане писането спира
+MAX_BUDGET_USD = float(os.getenv("MAX_BUDGET_USD", "15"))
+
+# Checkpoint директория — по един JSON на завършен раздел
+CHECKPOINT_DIR = PROCESSED_DIR / "sections"
+
 EMBEDDING_MODEL = "paraphrase-multilingual-mpnet-base-v2"
 
 CHUNK_SIZE_CHARS = 1500

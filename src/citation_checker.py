@@ -222,6 +222,38 @@ def review_section(
     return issues
 
 
+_NUMBER_RE = re.compile(r"\d")
+
+
+def applicability_warnings(
+    text: str,
+    retrieved: dict[str, list[RetrievedChunk]],
+) -> list[str]:
+    """Предупреждения за конкретни стойности, цитирани към МИНАЛИ оферти.
+
+    По ревюто: стойност от друга оферта (производителност, срок, количество)
+    може да е невалидна за текущия обект. Не блокира — маркира за човешка
+    проверка на приложимостта.
+    """
+    offer_sources = {
+        _normalize(c.source) for c in retrieved.get("offers", [])
+    }
+    if not offer_sources:
+        return []
+    warnings: list[str] = []
+    for match in CITATION_RE.finditer(text):
+        if _normalize(match.group(1)) not in offer_sources:
+            continue
+        context = text[max(0, match.start() - 180) : match.start()]
+        if _NUMBER_RE.search(context):
+            snippet = context.strip()[-90:].replace("\n", " ")
+            warnings.append(
+                f"Стойност от минала оферта — провери приложимостта за "
+                f"текущия обект: „…{snippet}“"
+            )
+    return warnings
+
+
 def is_section_clean(issues: list[CitationIssue]) -> bool:
     """True ако няма нецитирани/неподкрепени твърдения."""
     return len(issues) == 0

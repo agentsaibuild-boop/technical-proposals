@@ -195,6 +195,112 @@ if st.session_state.tender_text is not None:
 
 
 # ---------------------------------------------------------------------------
+# Матрица на изискванията + Регистър на фактите (Tier 3)
+# ---------------------------------------------------------------------------
+
+from src import facts_registry as facts_mod
+from src import requirements_matrix as matrix_mod
+
+if st.session_state.tender_text is not None:
+    requirements = matrix_mod.load()
+    matrix_label = ("📐 Матрица на изискванията"
+                    if not requirements
+                    else f"📐 Матрица на изискванията ({len(requirements)})")
+    with st.expander(matrix_label, expanded=False):
+        st.caption(
+            "Извлича всички изисквания от документите (задължителни/оценявани/"
+            "информативни), свързва ги с плана и показва покритието. Чистият "
+            "експорт се блокира при непокрито задължително/оценявано изискване."
+        )
+        if st.button("Извлечи изискванията (~$0.50–2)", key="extract_reqs"):
+            with st.spinner("Извличане документ по документ..."):
+                try:
+                    requirements = chat_handler.run_requirements_extraction()
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Грешка: {exc}")
+
+        if requirements:
+            if st.session_state.plan and st.button(
+                "Свържи с плана (~$0.30)", key="map_reqs"
+            ):
+                with st.spinner("Свързване на изисквания с раздели..."):
+                    try:
+                        chat_handler.map_requirements(st.session_state.plan)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Грешка: {exc}")
+
+            coverage = matrix_mod.coverage_report(requirements)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Изисквания", coverage.total)
+            c2.metric("Покрити от плана", coverage.covered)
+            c3.metric("Непокрити задълж./оцен.",
+                      len(coverage.missing_mandatory)
+                      + len(coverage.missing_scored))
+            for req in coverage.missing_mandatory:
+                st.error(f"{req.req_id} [задължително] {req.text} "
+                         f"({req.source_document}, {req.location})")
+            for req in coverage.missing_scored:
+                st.warning(f"{req.req_id} [оценявано] {req.text} "
+                           f"({req.source_document}, {req.location})")
+            df_reqs = pd.DataFrame([
+                {"ID": r.req_id, "Тип": r.rtype, "Тежест": r.weight,
+                 "Изискване": r.text, "Източник": r.source_document,
+                 "Място": r.location,
+                 "Раздели": ", ".join(map(str, r.sections)) or "—"}
+                for r in requirements
+            ])
+            st.dataframe(df_reqs, use_container_width=True, hide_index=True)
+
+    facts = facts_mod.load()
+    facts_label = ("📚 Регистър на фактите" if not facts
+                   else f"📚 Регистър на фактите "
+                        f"({sum(1 for f in facts if f.approved)}/{len(facts)} "
+                        "одобрени)")
+    with st.expander(facts_label, expanded=False):
+        st.caption(
+            "Каноничните стойности на проекта (срокове, количества, машини...) "
+            "— единственият валиден източник при противоречие. Одобрените "
+            "факти влизат във всеки раздел като цитируем източник "
+            "„Регистър на фактите“."
+        )
+        if st.button("Предложи факти от документите (~$0.30)", key="propose_facts"):
+            with st.spinner("Извличане на факти..."):
+                try:
+                    facts = chat_handler.propose_facts()
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Грешка: {exc}")
+
+        if facts:
+            df_facts = pd.DataFrame([
+                {"Одобрен": f.approved, "Категория": f.category,
+                 "Име": f.name, "Стойност": f.value, "Произход": f.source}
+                for f in facts
+            ])
+            edited = st.data_editor(
+                df_facts, use_container_width=True, hide_index=True,
+                key="facts_editor",
+                column_config={
+                    "Одобрен": st.column_config.CheckboxColumn(
+                        "Одобрен", help="Само одобрените влизат в писането"),
+                },
+            )
+            if st.button("💾 Запази регистъра", key="save_facts"):
+                facts_mod.save([
+                    facts_mod.Fact(
+                        category=row["Категория"], name=row["Име"],
+                        value=row["Стойност"], source=row["Произход"],
+                        approved=bool(row["Одобрен"]),
+                    )
+                    for _, row in edited.iterrows()
+                    if row["Име"] and row["Стойност"]
+                ])
+                st.success("Записан — одобрените факти влизат в писането.")
+
+
+# ---------------------------------------------------------------------------
 # Работен процес — план → писане → експорт
 # ---------------------------------------------------------------------------
 
@@ -362,10 +468,30 @@ if st.session_state.reports:
                 flags.append(f"🚫 {report.sanitized_citations} отхвърлени цитата")
             if written.placeholder_count:
                 flags.append(f"🔎 {written.placeholder_count} за проверка")
+            if report.warnings:
+                flags.append(f"⚖️ {len(report.warnings)} за приложимост")
             suffix = f" ({', '.join(flags)})" if flags else " ✅ верифициран"
             st.markdown(f"**{written.section.index}. {written.section.title}**{suffix}")
             with st.container(border=True):
                 st.markdown(written.text)
+                if report.warnings:
+                    st.markdown("**⚖️ Провери приложимостта (стойности от "
+                                "минали оферти):**")
+                    for w in report.warnings:
+                        st.markdown(f"- {w}")
+                if report.evidence:
+                    with st.expander(
+                        f"🔍 Доказателства (раздел {written.section.index}) — "
+                        "откъсите, подадени на писаря"
+                    ):
+                        for group, chunks in report.evidence.items():
+                            for c in chunks:
+                                page = (f", стр. {c['page']}"
+                                        if c.get("page") is not None else "")
+                                st.markdown(
+                                    f"**[{group}] {c['source']}{page}** "
+                                    f"(сходство {c.get('score', '—')})")
+                                st.text(c["text"][:600])
 
 
 # ---------------------------------------------------------------------------

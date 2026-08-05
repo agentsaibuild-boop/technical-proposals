@@ -18,8 +18,10 @@ from . import (
     config,
     document_indexer,
     export_docx,
+    facts_registry,
     intake,
     rag_retriever,
+    requirements_matrix,
 )
 from .anthropic_client import BudgetExceededError
 from .citation_checker import CitationIssue
@@ -66,7 +68,10 @@ def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
     tender_files_path().write_text(
         json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
     )
-    intake.clear()  # нова поръчка → старото интервю не важи
+    # нова поръчка → интервюто, матрицата и фактите от старата не важат
+    intake.clear()
+    requirements_matrix.clear()
+    facts_registry.clear()
     return total, combined, document_indexer.pop_warnings()
 
 
@@ -120,17 +125,9 @@ def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
 
 def run_intake() -> intake.IntakeResult:
     """Класифицира качените тръжни документи и генерира въпросите (1 API call)."""
-    path = tender_files_path()
-    if not path.exists():
-        raise RuntimeError("Няма индексирана тръжна документация.")
-    file_names = json.loads(path.read_text(encoding="utf-8"))
-    documents: list[tuple[str, str]] = []
-    for name in file_names:
-        md_path = config.PROCESSED_DIR / f"{Path(name).stem}.md"
-        if md_path.exists():
-            documents.append((name, md_path.read_text(encoding="utf-8")))
+    documents = _load_documents(tender_files_path())
     if not documents:
-        raise RuntimeError("Няма конвертирани документи в processed/.")
+        raise RuntimeError("Няма индексирана тръжна документация.")
     return intake.analyze(documents)
 
 
@@ -148,7 +145,59 @@ def index_schedule(paths: list[Path]) -> tuple[int, list[str]]:
     total = sum(
         document_indexer.index_file(p, config.COLLECTION_SCHEDULE) for p in paths
     )
+    schedule_files_path().write_text(
+        json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
+    )
     return total, document_indexer.pop_warnings()
+
+
+def schedule_files_path() -> Path:
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return config.PROCESSED_DIR / "_schedule_files.json"
+
+
+def _load_documents(files_json: Path) -> list[tuple[str, str]]:
+    """[(име, текст), ...] за записаните файлове от processed/ md версиите."""
+    if not files_json.exists():
+        return []
+    documents: list[tuple[str, str]] = []
+    for name in json.loads(files_json.read_text(encoding="utf-8")):
+        md_path = config.PROCESSED_DIR / f"{Path(name).stem}.md"
+        if md_path.exists():
+            documents.append((name, md_path.read_text(encoding="utf-8")))
+    return documents
+
+
+# ---------------------------------------------------------------------------
+# Матрица на изискванията + Регистър на фактите (Tier 3)
+# ---------------------------------------------------------------------------
+
+
+def run_requirements_extraction() -> list[requirements_matrix.Requirement]:
+    """Извлича изискванията от тръжните документи (API; ~$0.50–2 според обема)."""
+    documents = _load_documents(tender_files_path())
+    if not documents:
+        raise RuntimeError("Няма индексирана тръжна документация.")
+    return requirements_matrix.extract_all(documents)
+
+
+def map_requirements(plan: list[Section]) -> requirements_matrix.CoverageReport:
+    """Свързва изискванията с плана и връща отчет за покритието (1 API call)."""
+    requirements = requirements_matrix.load()
+    if not requirements:
+        raise RuntimeError("Първо извлечи изискванията.")
+    requirements = requirements_matrix.map_to_plan(requirements, plan)
+    return requirements_matrix.coverage_report(requirements)
+
+
+def propose_facts() -> list[facts_registry.Fact]:
+    """AI предлага канонични факти от поръчката + графика (1 API call, ~$0.30)."""
+    documents = _load_documents(tender_files_path()) + _load_documents(
+        schedule_files_path()
+    )
+    if not documents:
+        raise RuntimeError("Няма индексирани документи.")
+    return facts_registry.propose(documents)
 
 
 def reindex_archive() -> tuple[int, list[str]]:
@@ -197,10 +246,16 @@ class SectionReport:
     issues: list[CitationIssue] = field(default_factory=list)
     revisions: int = 0
     sanitized_citations: int = 0
+    warnings: list[str] = field(default_factory=list)  # приложимост и др.
+    evidence: dict = field(default_factory=dict)  # {група: [{source,page,text}]}
 
     @property
     def verified(self) -> bool:
-        """True само ако няма проблеми и никой цитат не е бил отхвърлен."""
+        """True само ако няма проблеми и никой цитат не е бил отхвърлен.
+
+        warnings (приложимост на минали оферти) не блокират — те са за
+        човешка преценка.
+        """
         return not self.issues and self.sanitized_citations == 0
 
 
@@ -211,19 +266,41 @@ def _check(written: WrittenSection, retrieved) -> list[CitationIssue]:
     return issues
 
 
+def _serialize_evidence(retrieved) -> dict:
+    return {
+        group: [
+            {"source": c.source, "page": c.page, "text": c.text,
+             "score": round(c.score, 3)}
+            for c in chunks
+        ]
+        for group, chunks in retrieved.items()
+    }
+
+
 def write_one_section(section: Section) -> SectionReport:
-    """Retrieve → write → (validate + review) → (revise)* → sanitize."""
+    """Retrieve (+факти) → write (с изисквания) → (validate + review) →
+    (revise)* → sanitize → предупреждения за приложимост."""
     retrieved = rag_retriever.retrieve_for_section(
         section.title, section.brief, section.required_sources
     )
-    written = write_section(section, retrieved)
+    # одобрените канонични факти влизат като приоритетен източник
+    facts_chunk = facts_registry.approved_facts_chunk()
+    if facts_chunk is not None:
+        retrieved = {"facts": [facts_chunk], **retrieved}
+
+    # изискванията от матрицата, които този раздел трябва да покрие
+    section_reqs = requirements_matrix.requirements_for_section(section.index)
+    req_texts = [f"[{r.rtype}] {r.text}" for r in section_reqs] or None
+
+    written = write_section(section, retrieved, requirements=req_texts)
 
     revisions = 0
     issues = _check(written, retrieved)
     while issues and revisions < config.MAX_REVISION_ROUNDS:
         feedback = citation_checker.format_feedback(issues)
         written = write_section(
-            section, retrieved, previous_text=written.text, feedback=feedback
+            section, retrieved, previous_text=written.text, feedback=feedback,
+            requirements=req_texts,
         )
         revisions += 1
         issues = _check(written, retrieved)
@@ -249,6 +326,8 @@ def write_one_section(section: Section) -> SectionReport:
         issues=issues,
         revisions=revisions,
         sanitized_citations=sanitized,
+        warnings=citation_checker.applicability_warnings(written.text, retrieved),
+        evidence=_serialize_evidence(retrieved),
     )
 
 
@@ -271,6 +350,8 @@ def save_checkpoint(report: SectionReport) -> None:
         "issues": [vars(i) for i in report.issues],
         "revisions": report.revisions,
         "sanitized_citations": report.sanitized_citations,
+        "warnings": report.warnings,
+        "evidence": report.evidence,
     }
     _checkpoint_path(report.written.section.index).write_text(
         json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
@@ -303,6 +384,8 @@ def load_checkpoints(plan: list[Section]) -> dict[int, SectionReport]:
             issues=[CitationIssue(**i) for i in data.get("issues", [])],
             revisions=data.get("revisions", 0),
             sanitized_citations=data.get("sanitized_citations", 0),
+            warnings=data.get("warnings", []),
+            evidence=data.get("evidence", {}),
         )
     return reports
 
@@ -380,6 +463,17 @@ def export(
                 f"раздела ({titles}...). Прегледай ги в работната версия или "
                 "одобри изрично експорта."
             )
+        # покритие по матрицата на изискванията (ако е правена)
+        requirements = requirements_matrix.load()
+        if requirements and not approved_despite_issues:
+            coverage = requirements_matrix.coverage_report(requirements)
+            if coverage.blocks_clean_export:
+                raise export_docx.UnverifiedExportError(
+                    f"Чист експорт е блокиран: непокрити изисквания — "
+                    f"{len(coverage.missing_mandatory)} задължителни, "
+                    f"{len(coverage.missing_scored)} оценявани. Виж матрицата "
+                    "на изискванията, коригирай плана или одобри изрично."
+                )
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     suffix = "chista" if mode == "clean" else "rabotna"

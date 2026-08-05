@@ -84,8 +84,8 @@ with st.sidebar:
 
     st.subheader("2. Линеен график")
     schedule_files = st.file_uploader(
-        "Excel/PDF (от schedule-generator)",
-        type=["xlsx", "pdf"],
+        "Excel/PDF/DOCX (график, КСС)",
+        type=["xlsx", "pdf", "docx"],
         accept_multiple_files=True,
         key="schedule",
     )

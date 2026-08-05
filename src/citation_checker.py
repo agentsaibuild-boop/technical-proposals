@@ -90,9 +90,10 @@ def validate_citations(
                 )
             )
             continue
+        pages = allowed[key]
+        has_paged_chunks = any(p is not None for p in pages)
         if page_raw is not None:
             page = int(page_raw)
-            pages = allowed[key]
             if page not in pages:
                 issues.append(
                     CitationIssue(
@@ -104,6 +105,18 @@ def validate_citations(
                         ),
                     )
                 )
+        elif has_paged_chunks:
+            # източник със страници, цитиран без страница → непроследим цитат
+            issues.append(
+                CitationIssue(
+                    quote=match.group(0),
+                    reason=(
+                        f"Цитатът към „{source_raw}“ е без страница, а откъсите от "
+                        "този файл имат страници. Добави ', стр. N' с точната "
+                        "страница от цитата на откъса."
+                    ),
+                )
+            )
     return issues
 
 
@@ -123,10 +136,15 @@ def sanitize_citations(
         nonlocal replaced
         key = _normalize(match.group(1))
         page_raw = match.group(2)
-        if key in allowed and (
-            page_raw is None or int(page_raw) in allowed[key]
-        ):
-            return match.group(0)
+        if key in allowed:
+            pages = allowed[key]
+            has_paged_chunks = any(p is not None for p in pages)
+            if page_raw is not None:
+                if int(page_raw) in pages:
+                    return match.group(0)
+            elif not has_paged_chunks:
+                # източник без страници (DOCX/XLSX) — цитат без страница е ОК
+                return match.group(0)
         replaced += 1
         return config.CITATION_PLACEHOLDER
 

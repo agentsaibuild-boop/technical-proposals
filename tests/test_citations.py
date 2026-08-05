@@ -123,6 +123,10 @@ def test_comma_in_filename_fake_source_rejected():
     assert config.CITATION_PLACEHOLDER in clean
 
 
-def test_comma_in_filename_citation_without_page():
+def test_comma_in_filename_citation_without_page_now_flagged():
+    # Tier 1: източник СЪС страници, цитиран без страница → проблем
+    # (преди се приемаше — ревюто посочи, че това прави цитата непроследим)
     text = f"Общ ангажимент [източник: {_LONG}]."
-    assert validate_citations(text, _retrieved_comma()) == []
+    issues = validate_citations(text, _retrieved_comma())
+    assert len(issues) == 1
+    assert "без страница" in issues[0].reason

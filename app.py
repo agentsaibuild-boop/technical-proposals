@@ -218,10 +218,31 @@ with col_write:
             st.error(f"Грешка при писане: {exc}")
 
 with col_export:
-    if st.button("📄 Експорт DOCX", use_container_width=True,
-                 disabled=not st.session_state.reports):
+    reports = st.session_state.reports
+    export_mode = st.radio(
+        "Режим на експорт",
+        options=["draft", "clean"],
+        format_func=lambda m: ("📄 Работна версия (воден знак + цитати)"
+                               if m == "draft"
+                               else "📄 Чиста версия (за оформяне)"),
+        key="export_mode",
+        disabled=not reports,
+    )
+    approved = False
+    if reports and export_mode == "clean":
+        unverified = [r for r in reports if not r.verified]
+        if unverified:
+            st.warning(f"{len(unverified)} раздела не са верифицирани — "
+                       "чистият експорт е блокиран.")
+            approved = st.checkbox(
+                "Прегледах ги и одобрявам експорта въпреки това",
+                key="approve_unverified_export",
+            )
+    if st.button("Експортирай", use_container_width=True, disabled=not reports):
         try:
-            path = chat_handler.export(st.session_state.reports)
+            path = chat_handler.export(
+                reports, mode=export_mode, approved_despite_issues=approved
+            )
             st.session_state.export_path = path
             say("assistant", f"Документът е готов: `{path.name}`")
         except Exception as exc:

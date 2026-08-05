@@ -323,9 +323,36 @@ def export(
     reports: list[SectionReport],
     title: str = "Техническо предложение",
     metadata: dict | None = None,
+    mode: str = "draft",
+    approved_despite_issues: bool = False,
 ) -> Path:
+    """Експортира DOCX.
+
+    mode="draft": винаги позволен — воден знак, цитати, приложение с проблеми.
+    mode="clean": цитатите се премахват; БЛОКИРАН при неверифицирани раздели,
+        освен ако потребителят изрично не е одобрил (approved_despite_issues).
+    """
+    if mode == "clean":
+        unverified = [r for r in reports if not r.verified]
+        if unverified and not approved_despite_issues:
+            titles = ", ".join(
+                f"{r.written.section.index}. {r.written.section.title}"
+                for r in unverified[:5]
+            )
+            raise export_docx.UnverifiedExportError(
+                f"Чист експорт е блокиран: {len(unverified)} неверифицирани "
+                f"раздела ({titles}...). Прегледай ги в работната версия или "
+                "одобри изрично експорта."
+            )
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    out_path = config.OUTPUT_DIR / f"tehnichesko_predlozhenie_{stamp}.docx"
+    suffix = "chista" if mode == "clean" else "rabotna"
+    out_path = config.OUTPUT_DIR / f"tehnichesko_predlozhenie_{suffix}_{stamp}.docx"
     return export_docx.export_proposal(
-        [r.written for r in reports], out_path, title=title, metadata=metadata
+        [r.written for r in reports],
+        out_path,
+        title=title,
+        metadata=metadata,
+        mode=mode,
+        reports=reports,
     )

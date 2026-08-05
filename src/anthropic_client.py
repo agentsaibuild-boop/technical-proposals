@@ -45,6 +45,21 @@ def get_client() -> Anthropic:
     return _client
 
 
+def worst_case_call_cost(system: str, messages: list[dict], max_tokens: int) -> float:
+    """Консервативна горна оценка на цената на ЕДНА заявка (USD).
+
+    Вход: ~2 символа/токен за кирилица (консервативно); изход: пълният
+    max_tokens. Така лимитът е истински таван — една голяма заявка не може
+    да го надхвърли, защото се резервира предварително.
+    """
+    input_chars = len(system) + sum(len(str(m.get("content", ""))) for m in messages)
+    est_input_tokens = input_chars / 2
+    return (
+        est_input_tokens / 1_000_000 * config.PRICE_INPUT_PER_MTOK
+        + max_tokens / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
+    )
+
+
 def complete(
     system: str,
     messages: list[dict],
@@ -54,12 +69,16 @@ def complete(
     """Извиква Anthropic API и връща текстовия отговор.
 
     Raises:
-        BudgetExceededError: при достигнат MAX_BUDGET_USD (преди заявката)
+        BudgetExceededError: ако натрупаната цена + консервативната цена на
+            тази заявка би надхвърлила MAX_BUDGET_USD (проверка ПРЕДИ заявката,
+            с резерв — лимитът не може да бъде надхвърлен)
     """
     cost = estimated_cost()
-    if cost >= config.MAX_BUDGET_USD:
+    reserve = worst_case_call_cost(system, messages, max_tokens)
+    if cost + reserve > config.MAX_BUDGET_USD:
         raise BudgetExceededError(
-            f"Достигнат бюджетен лимит: ~${cost:.2f} от ${config.MAX_BUDGET_USD:.2f}. "
+            f"Бюджетен лимит: изразходвани ~${cost:.2f}, следващата заявка може "
+            f"да струва до ~${reserve:.2f}, а лимитът е ${config.MAX_BUDGET_USD:.2f}. "
             "Увеличи MAX_BUDGET_USD в .env, за да продължиш."
         )
 

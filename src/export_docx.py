@@ -1,14 +1,40 @@
-"""Export DOCX — сглобява всички раздели в един финален документ."""
+"""Export DOCX — сглобява всички раздели в един финален документ.
+
+Два режима:
+- "draft"  → РАБОТНА ЧЕРНОВА: воден знак на всяка страница, цитатите остават,
+             приложение с неразрешените проблеми. Винаги позволен.
+- "clean"  → ЧИСТА ВЕРСИЯ: работните цитати [източник: ...] са премахнати.
+             Блокиран, докато има неверифицирани раздели (освен при изрично
+             одобрение от потребителя — предава се от UI).
+Плейсхолдерът [ИЗИСКВА ПРОВЕРКА] остава и в двата режима — той е видимата
+задача за човека и не се маскира.
+"""
 
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date
 from pathlib import Path
 
-from .proposal_writer import WrittenSection
+from .proposal_writer import CITATION_RE, WrittenSection
 
 log = logging.getLogger(__name__)
+
+DRAFT_WATERMARK = "РАБОТНА ЧЕРНОВА — НЕ Е ЗА ПОДАВАНЕ"
+
+
+class UnverifiedExportError(RuntimeError):
+    """Чист експорт е поискан при неверифицирани раздели без изрично одобрение."""
+
+
+def strip_citations(text: str) -> str:
+    """Премахва работните цитати [източник: ...] и подрежда празните места."""
+    text = CITATION_RE.sub("", text)
+    text = re.sub(r"[ \t]+([.,;:!?])", r"\1", text)  # " ." → "."
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
+    return text
 
 
 def _setup_styles(document) -> None:
@@ -28,9 +54,31 @@ def _setup_styles(document) -> None:
         style.font.size = Pt(size)
 
 
-def _add_title_page(document, title: str, metadata: dict | None) -> None:
+def _add_watermark_header(document) -> None:
+    """Воден знак в колонтитула на всяка страница (draft режим)."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.shared import Pt
+    from docx.shared import Pt, RGBColor
+
+    for section in document.sections:
+        para = section.header.paragraphs[0]
+        para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = para.add_run(DRAFT_WATERMARK)
+        run.bold = True
+        run.font.size = Pt(11)
+        run.font.color.rgb = RGBColor(0xB0, 0x30, 0x20)
+
+
+def _add_title_page(document, title: str, metadata: dict | None, draft: bool) -> None:
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt, RGBColor
+
+    if draft:
+        notice = document.add_paragraph()
+        notice.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = notice.add_run(DRAFT_WATERMARK)
+        run.bold = True
+        run.font.size = Pt(14)
+        run.font.color.rgb = RGBColor(0xB0, 0x30, 0x20)
 
     para = document.add_paragraph()
     para.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -67,44 +115,76 @@ def _add_markdown_ish(document, text: str) -> None:
             document.add_paragraph(stripped)
 
 
+def _add_issues_annex(document, reports) -> None:
+    """Приложение в draft режима: какво не е верифицирано и защо."""
+    problem_reports = [r for r in reports if not r.verified]
+    if not problem_reports:
+        return
+    document.add_page_break()
+    document.add_heading("ПРИЛОЖЕНИЕ: неразрешени проблеми (за преглед)", level=1)
+    for report in problem_reports:
+        document.add_heading(
+            f"Раздел {report.written.section.index}: "
+            f"{report.written.section.title}",
+            level=2,
+        )
+        if report.sanitized_citations:
+            document.add_paragraph(
+                f"Отхвърлени невалидни цитата: {report.sanitized_citations} "
+                "(заменени с [ИЗИСКВА ПРОВЕРКА])",
+                style="List Bullet",
+            )
+        for issue in report.issues:
+            document.add_paragraph(
+                f"„{issue.quote}“ — {issue.reason}", style="List Bullet"
+            )
+
+
 def export_proposal(
     sections: list[WrittenSection],
     output_path: Path,
     title: str = "Техническо предложение",
     metadata: dict | None = None,
+    mode: str = "draft",
+    reports=None,
 ) -> Path:
-    """Експортира готовите раздели в DOCX.
+    """Експортира разделите в DOCX.
 
     Args:
-        sections: Готовите раздели в реда на писане
-        output_path: Път до изходния .docx файл
-        title: Заглавие на документа
-        metadata: Допълнителни метаданни (възложител, поръчка №, дата)
-
-    Returns:
-        Път до създадения файл
+        mode: "draft" (воден знак + цитати + приложение с проблеми) или
+              "clean" (цитатите премахнати; извиква се само след проверка
+              на верификацията — виж chat_handler.export)
+        reports: SectionReport списък (за приложението с проблеми в draft)
     """
     import docx
 
+    draft = mode != "clean"
     document = docx.Document()
     _setup_styles(document)
-    _add_title_page(document, title, metadata)
+    if draft:
+        _add_watermark_header(document)
+    _add_title_page(document, title, metadata, draft)
 
     all_sources: set[str] = set()
     for written in sections:
         document.add_heading(
             f"{written.section.index}. {written.section.title}", level=1
         )
-        _add_markdown_ish(document, written.text)
+        text = written.text if draft else strip_citations(written.text)
+        _add_markdown_ish(document, text)
         all_sources.update(written.sources_used)
 
-    if all_sources:
+    if draft and all_sources:
         document.add_page_break()
         document.add_heading("Използвани източници", level=1)
         for source in sorted(all_sources):
             document.add_paragraph(source, style="List Bullet")
 
+    if draft and reports:
+        _add_issues_annex(document, reports)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     document.save(str(output_path))
-    log.info("Експортиран DOCX: %s (%d раздела)", output_path, len(sections))
+    log.info("Експортиран DOCX (%s): %s (%d раздела)",
+             mode, output_path, len(sections))
     return output_path

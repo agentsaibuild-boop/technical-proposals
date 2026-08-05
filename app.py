@@ -208,9 +208,11 @@ if st.session_state.tender_text is not None:
                     else f"📐 Матрица на изискванията ({len(requirements)})")
     with st.expander(matrix_label, expanded=False):
         st.caption(
-            "Извлича всички изисквания от документите (задължителни/оценявани/"
-            "информативни), свързва ги с плана и показва покритието. Чистият "
-            "експорт се блокира при непокрито задължително/оценявано изискване."
+            "Извлича изисквания от документите (задължителни/оценявани/"
+            "информативни), свързва ги с плана и показва кои имат назначен "
+            "раздел. Чистият експорт се блокира при задължително/оценявано "
+            "изискване без раздел. ⚠️ „Назначен раздел“ ≠ „доказано отговорено "
+            "в текста“ — финалната проверка е човешка (виж работната версия)."
         )
         if st.button("Извлечи изискванията (~$0.50–2)", key="extract_reqs"):
             with st.spinner("Извличане документ по документ..."):
@@ -233,9 +235,9 @@ if st.session_state.tender_text is not None:
 
             coverage = matrix_mod.coverage_report(requirements)
             c1, c2, c3 = st.columns(3)
-            c1.metric("Изисквания", coverage.total)
-            c2.metric("Покрити от плана", coverage.covered)
-            c3.metric("Непокрити задълж./оцен.",
+            c1.metric("Извлечени изисквания", coverage.total)
+            c2.metric("С назначен раздел", coverage.covered)
+            c3.metric("Без раздел (задълж./оцен.)",
                       len(coverage.missing_mandatory)
                       + len(coverage.missing_scored))
             for req in coverage.missing_mandatory:

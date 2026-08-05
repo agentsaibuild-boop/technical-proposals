@@ -54,6 +54,10 @@ MAP_SYSTEM_PROMPT = """Ти си експерт по строителни тръ
 
 # документи над този размер се извличат на части
 EXTRACT_CHUNK_CHARS = 60_000
+# застъпване между частите — изискване на границата се вижда цяло поне веднъж
+EXTRACT_OVERLAP_CHARS = 3_000
+# максимум изисквания в една mapping заявка (голяма поръчка → партиди)
+MAP_BATCH_SIZE = 80
 
 
 @dataclass
@@ -68,6 +72,13 @@ class Requirement:
 
     @property
     def covered(self) -> bool:
+        """Има назначен раздел в плана.
+
+        ВАЖНО (одит след ревюто): „покрито“ тук означава „планирано за
+        покриване“ — НЕ че написаният текст доказуемо отговаря на
+        изискването. Проверката „отговорено ли е в текста“ е следващият етап
+        (виж ROADMAP, requirement states drafted/reviewed/approved).
+        """
         return bool(self.sections)
 
 
@@ -128,11 +139,33 @@ def parse_extracted(raw: str, doc_name: str, start_index: int) -> list[Requireme
     return requirements
 
 
+def _normalize_req_text(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def dedupe(requirements: list[Requirement]) -> list[Requirement]:
+    """Премахва дубликати (от застъпените части) по нормализиран текст."""
+    seen: set[str] = set()
+    unique: list[Requirement] = []
+    for req in requirements:
+        key = _normalize_req_text(req.text)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(req)
+    return unique
+
+
 def extract_from_document(doc_name: str, doc_text: str,
                           start_index: int) -> list[Requirement]:
-    """Извлича изискванията от един документ (на части при голям обем)."""
+    """Извлича изискванията от един документ (застъпени части при голям обем).
+
+    Fail-closed: отрязан по max_tokens отговор спира извличането с грешка —
+    непълен списък НЕ се приема мълчаливо.
+    """
     requirements: list[Requirement] = []
-    for offset in range(0, len(doc_text), EXTRACT_CHUNK_CHARS):
+    step = EXTRACT_CHUNK_CHARS - EXTRACT_OVERLAP_CHARS
+    for offset in range(0, len(doc_text), step):
         part = doc_text[offset : offset + EXTRACT_CHUNK_CHARS]
         raw = anthropic_client.complete(
             system=EXTRACT_SYSTEM_PROMPT,
@@ -144,10 +177,18 @@ def extract_from_document(doc_name: str, doc_text: str,
             max_tokens=8000,
             temperature=0.1,
         )
+        if anthropic_client.last_meta.get("truncated"):
+            raise ValueError(
+                f"Извличането от „{doc_name}“ (част от символ {offset}) е "
+                "отрязано по max_tokens — списъкът би бил непълен. Пусни "
+                "извличането отново; при повторение раздели документа."
+            )
         requirements += parse_extracted(
             raw, doc_name, start_index + len(requirements)
         )
-    return requirements
+        if offset + EXTRACT_CHUNK_CHARS >= len(doc_text):
+            break
+    return dedupe(requirements)
 
 
 def extract_all(documents: list[tuple[str, str]]) -> list[Requirement]:
@@ -180,27 +221,54 @@ def parse_mapping(raw: str) -> dict[str, list[int]]:
     }
 
 
+def check_mapping_complete(
+    requested_ids: list[str], mapping: dict[str, list[int]]
+) -> None:
+    """Fail-closed: моделът трябва да върне ВСЯКО поискано req_id.
+
+    Липсващо ID не се тълкува като „непокрито“ — то е неотговорено и
+    свързването се отхвърля, за да не се смесят двете състояния.
+    """
+    missing = [rid for rid in requested_ids if rid not in mapping]
+    if missing:
+        raise ValueError(
+            f"Свързването е непълно: {len(missing)} изисквания без отговор "
+            f"от модела (напр. {', '.join(missing[:5])}). Пусни свързването "
+            "отново."
+        )
+
+
 def map_to_plan(requirements: list[Requirement], plan) -> list[Requirement]:
-    """Свързва изискванията с разделите от плана (API call) и пази резултата."""
-    req_lines = "\n".join(
-        f"{r.req_id} [{r.rtype}] {r.text}" for r in requirements
-    )
+    """Свързва изискванията с разделите от плана (на партиди, fail-closed)."""
     plan_lines = "\n".join(f"{s.index}. {s.title} — {s.brief}" for s in plan)
-    raw = anthropic_client.complete(
-        system=MAP_SYSTEM_PROMPT,
-        messages=[{
-            "role": "user",
-            "content": f"ИЗИСКВАНИЯ:\n{req_lines}\n\nРАЗДЕЛИ:\n{plan_lines}",
-        }],
-        max_tokens=8000,
-        temperature=0.1,
-    )
-    mapping = parse_mapping(raw)
     valid_indices = {s.index for s in plan}
-    for req in requirements:
-        req.sections = [
-            i for i in mapping.get(req.req_id, []) if i in valid_indices
-        ]
+
+    for start in range(0, len(requirements), MAP_BATCH_SIZE):
+        batch = requirements[start : start + MAP_BATCH_SIZE]
+        req_lines = "\n".join(
+            f"{r.req_id} [{r.rtype}] {r.text}" for r in batch
+        )
+        raw = anthropic_client.complete(
+            system=MAP_SYSTEM_PROMPT,
+            messages=[{
+                "role": "user",
+                "content": f"ИЗИСКВАНИЯ:\n{req_lines}\n\nРАЗДЕЛИ:\n{plan_lines}",
+            }],
+            max_tokens=8000,
+            temperature=0.1,
+        )
+        if anthropic_client.last_meta.get("truncated"):
+            raise ValueError(
+                "Свързването е отрязано по max_tokens — резултатът би бил "
+                "непълен. Пусни свързването отново."
+            )
+        mapping = parse_mapping(raw)
+        check_mapping_complete([r.req_id for r in batch], mapping)
+        for req in batch:
+            req.sections = [
+                i for i in mapping.get(req.req_id, []) if i in valid_indices
+            ]
+
     save(requirements)
     return requirements
 

@@ -469,8 +469,8 @@ def export(
             coverage = requirements_matrix.coverage_report(requirements)
             if coverage.blocks_clean_export:
                 raise export_docx.UnverifiedExportError(
-                    f"Чист експорт е блокиран: непокрити изисквания — "
-                    f"{len(coverage.missing_mandatory)} задължителни, "
+                    f"Чист експорт е блокиран: изисквания БЕЗ назначен раздел "
+                    f"в плана — {len(coverage.missing_mandatory)} задължителни, "
                     f"{len(coverage.missing_scored)} оценявани. Виж матрицата "
                     "на изискванията, коригирай плана или одобри изрично."
                 )

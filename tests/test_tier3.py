@@ -89,7 +89,7 @@ def test_clean_export_blocked_by_uncovered_mandatory(tmp_path, monkeypatch):
     reqs = requirements_matrix.parse_extracted(EXTRACT_RESPONSE, "ТС.docx", 0)
     requirements_matrix.save(reqs)  # непокрити mandatory+scored
 
-    with pytest.raises(UnverifiedExportError, match="непокрити"):
+    with pytest.raises(UnverifiedExportError, match="БЕЗ назначен раздел"):
         chat_handler.export([_report(verified=True)], mode="clean")
     # изричното одобрение отключва
     path = chat_handler.export([_report(verified=True)], mode="clean",

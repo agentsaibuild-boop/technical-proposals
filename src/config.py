@@ -21,6 +21,10 @@ OUTPUT_DIR = ROOT / "output"
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
+# Симулационен режим: AI отговорите се заместват локално ($0) — репетиция на
+# процеса, НЕ тест за качество. Виж src/simulator.py.
+SIMULATION_MODE = os.getenv("SIMULATION_MODE", "").lower() in ("1", "true", "yes")
+
 WRITER_MAX_TOKENS = 8000
 PLANNER_MAX_TOKENS = 16000
 REVIEWER_MAX_TOKENS = 2000

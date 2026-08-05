@@ -73,6 +73,15 @@ def complete(
             тази заявка би надхвърлила MAX_BUDGET_USD (проверка ПРЕДИ заявката,
             с резерв — лимитът не може да бъде надхвърлен)
     """
+    if config.SIMULATION_MODE:
+        from . import simulator
+
+        usage["calls"] += 1
+        last_meta["stop_reason"] = "end_turn"
+        last_meta["request_id"] = "simulated"
+        last_meta["truncated"] = False
+        return simulator.simulate(system, messages, max_tokens)
+
     cost = estimated_cost()
     reserve = worst_case_call_cost(system, messages, max_tokens)
     if cost + reserve > config.MAX_BUDGET_USD:

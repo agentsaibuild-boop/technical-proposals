@@ -13,7 +13,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import citation_checker, config, document_indexer, export_docx, rag_retriever
+from . import (
+    citation_checker,
+    config,
+    document_indexer,
+    export_docx,
+    intake,
+    rag_retriever,
+)
 from .anthropic_client import BudgetExceededError
 from .citation_checker import CitationIssue
 from .proposal_writer import WrittenSection, write_section
@@ -59,6 +66,7 @@ def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
     tender_files_path().write_text(
         json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
     )
+    intake.clear()  # нова поръчка → старото интервю не важи
     return total, combined, document_indexer.pop_warnings()
 
 
@@ -83,13 +91,16 @@ _TENDER_DOC_CATEGORIES = {
 
 
 def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
-    """Връща списък от липсващи категории тръжни документи (по имена на файлове).
+    """Връща списък от липсващи категории тръжни документи.
 
-    Празен списък = всичко нужно за структурата на ТП изглежда налично.
-    Евристика по имена — файл с друго име може да съдържа същото съдържание,
-    затова резултатът е предупреждение, не блокада.
+    Предпочита съдържателната класификация от входното интервю (ако е
+    правено); иначе пада до евристика по имена на файлове. Празен списък =
+    всичко нужно за структурата на ТП изглежда налично.
     """
     if file_names is None:
+        result = intake.load_result()
+        if result is not None and result.classifications:
+            return result.missing_structure_classes()
         path = tender_files_path()
         file_names = (
             json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
@@ -100,6 +111,27 @@ def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
         if not any(k in name for k in keywords for name in lowered):
             missing.append(label)
     return missing
+
+
+# ---------------------------------------------------------------------------
+# Входно интервю
+# ---------------------------------------------------------------------------
+
+
+def run_intake() -> intake.IntakeResult:
+    """Класифицира качените тръжни документи и генерира въпросите (1 API call)."""
+    path = tender_files_path()
+    if not path.exists():
+        raise RuntimeError("Няма индексирана тръжна документация.")
+    file_names = json.loads(path.read_text(encoding="utf-8"))
+    documents: list[tuple[str, str]] = []
+    for name in file_names:
+        md_path = config.PROCESSED_DIR / f"{Path(name).stem}.md"
+        if md_path.exists():
+            documents.append((name, md_path.read_text(encoding="utf-8")))
+    if not documents:
+        raise RuntimeError("Няма конвертирани документи в processed/.")
+    return intake.analyze(documents)
 
 
 def load_tender_text() -> str | None:
@@ -145,7 +177,11 @@ def reindex_knowledge() -> tuple[int, list[str]]:
 
 
 def generate_plan(tender_text: str, feedback: str | None = None) -> list[Section]:
-    plan = plan_proposal(tender_text, feedback=feedback)
+    plan = plan_proposal(
+        tender_text,
+        feedback=feedback,
+        intake_context=intake.build_planner_context(),
+    )
     clear_checkpoints()  # нов план → старите checkpoint-и не важат
     return plan
 

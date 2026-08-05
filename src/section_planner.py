@@ -44,16 +44,12 @@ PLANNER_SYSTEM_PROMPT = """Ти си експерт по строителни т
 """
 
 
-def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Section]:
-    """Генерира план за предложение въз основа на тръжна документация.
-
-    Args:
-        tender_summary: Текст/резюме на тръжната документация
-        feedback: Опционална обратна връзка от потребителя за преработка на плана
-
-    Returns:
-        Списък от Section обекти, в реда на писане
-    """
+def build_planner_input(
+    tender_summary: str,
+    feedback: str | None = None,
+    intake_context: str = "",
+) -> str:
+    """Сглобява user съобщението за планера (отделено за тестове без API)."""
     if len(tender_summary) > config.PLANNER_CONTEXT_CHARS:
         log.warning(
             "Тръжната документация е %d символа — подавам първите %d",
@@ -62,7 +58,10 @@ def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Sect
         )
         tender_summary = tender_summary[: config.PLANNER_CONTEXT_CHARS]
 
-    user_parts = [
+    user_parts: list[str] = []
+    if intake_context:
+        user_parts.append(intake_context + "\n\n")
+    user_parts += [
         "ТРЪЖНА ДОКУМЕНТАЦИЯ:\n\n",
         tender_summary,
         "\n\nГенерирай плана като JSON масив.",
@@ -71,10 +70,29 @@ def plan_proposal(tender_summary: str, feedback: str | None = None) -> list[Sect
         user_parts.append(
             f"\n\nОБРАТНА ВРЪЗКА ОТ ПОТРЕБИТЕЛЯ (задължително я отрази):\n{feedback}"
         )
+    return "".join(user_parts)
+
+
+def plan_proposal(
+    tender_summary: str,
+    feedback: str | None = None,
+    intake_context: str = "",
+) -> list[Section]:
+    """Генерира план за предложение въз основа на тръжна документация.
+
+    Args:
+        tender_summary: Текст/резюме на тръжната документация
+        feedback: Опционална обратна връзка от потребителя за преработка на плана
+        intake_context: Резултати от входното интервю (класификация + отговори)
+
+    Returns:
+        Списък от Section обекти, в реда на писане
+    """
+    user_message = build_planner_input(tender_summary, feedback, intake_context)
 
     raw = anthropic_client.complete(
         system=PLANNER_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": "".join(user_parts)}],
+        messages=[{"role": "user", "content": user_message}],
         max_tokens=config.PLANNER_MAX_TOKENS,
         temperature=0.2,
     )

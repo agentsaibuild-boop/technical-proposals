@@ -137,6 +137,64 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
+# Входно интервю — класификация на документите + въпроси (Tier 2)
+# ---------------------------------------------------------------------------
+
+from src import intake as intake_mod
+
+if st.session_state.tender_text is not None:
+    intake_result = intake_mod.load_result()
+    label = ("🕵️ Входно интервю" if intake_result is None
+             else "🕵️ Входно интервю ✓")
+    with st.expander(label, expanded=intake_result is None):
+        st.caption(
+            "Препоръчително преди плана: системата класифицира качените "
+            "документи по съдържание, съобщава какво липсва и задава целеви "
+            "въпроси. Отговорите влизат в контекста на планирането. "
+            "(~$0.20–0.50 за анализа)"
+        )
+        if st.button("Анализирай документите", key="run_intake"):
+            with st.spinner("Класифициране и подготовка на въпросите..."):
+                try:
+                    intake_result = chat_handler.run_intake()
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Грешка при анализа: {exc}")
+
+        if intake_result is not None:
+            st.markdown("**Класификация на документите:**")
+            for c in intake_result.classifications:
+                label_bg = intake_mod.INTAKE_CLASSES.get(
+                    c.get("class", ""), c.get("class", "?"))
+                st.markdown(f"- `{c.get('file')}` → **{label_bg}** — "
+                            f"{c.get('reason', '')}")
+            missing = intake_result.missing_structure_classes()
+            if missing:
+                st.warning("Липсват: " + ", ".join(missing))
+
+            if intake_result.skipped:
+                st.markdown("**Отговорено от документите:**")
+                for s in intake_result.skipped:
+                    st.markdown(f"- {s.get('question')} → *{s.get('answer')}*")
+
+            if intake_result.questions:
+                st.markdown("**Въпроси към теб** (попълни каквото знаеш — "
+                            "празните се пропускат):")
+                saved = intake_mod.load_answers()
+                answers: dict[str, str] = {}
+                for i, q in enumerate(intake_result.questions):
+                    question = q.get("question", "")
+                    help_text = q.get("why") or None
+                    answers[question] = st.text_area(
+                        question, value=saved.get(question, ""),
+                        key=f"intake_q_{i}", height=68, help=help_text,
+                    )
+                if st.button("💾 Запази отговорите", key="save_intake"):
+                    intake_mod.save_answers(answers)
+                    st.success("Записани — ще бъдат подадени на планера.")
+
+
+# ---------------------------------------------------------------------------
 # Работен процес — план → писане → експорт
 # ---------------------------------------------------------------------------
 

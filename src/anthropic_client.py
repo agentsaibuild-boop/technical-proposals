@@ -203,3 +203,29 @@ def extract_json_array(text: str) -> list:
     """Извлича JSON масив от отговор на модела (виж extract_json_array_ex)."""
     result, _ = extract_json_array_ex(text)
     return result
+
+
+def extract_json_object(text: str) -> dict:
+    """Извлича JSON обект от отговор на модела (същите ремонтни слоеве)."""
+    fenced = _JSON_FENCE_RE.search(text)
+    if fenced:
+        text = fenced.group(1)
+    start = text.find("{")
+    if start == -1:
+        raise ValueError(f"Няма JSON обект в отговора: {text[:200]!r}")
+    end = text.rfind("}")
+    candidate = text[start : end + 1] if end > start else text[start:]
+
+    attempts = [
+        candidate,
+        _escape_inner_quotes(candidate),
+        _TRAILING_COMMA_RE.sub(r"\1", _escape_inner_quotes(candidate)),
+    ]
+    for attempt in attempts:
+        try:
+            result = json.loads(attempt)
+            if isinstance(result, dict):
+                return result
+        except json.JSONDecodeError:
+            continue
+    raise ValueError(f"Непарсваем JSON обект: {candidate[:300]!r}")

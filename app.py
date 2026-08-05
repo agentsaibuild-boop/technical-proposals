@@ -143,8 +143,23 @@ with st.sidebar:
 col_plan, col_write, col_export = st.columns(3)
 
 with col_plan:
+    plan_allowed = st.session_state.tender_text is not None
+    if plan_allowed:
+        missing_docs = chat_handler.check_tender_completeness()
+        if missing_docs:
+            st.warning(
+                "**Липсват документи, определящи структурата на ТП:**\n\n- "
+                + "\n- ".join(missing_docs)
+                + "\n\nПравилно техническо предложение НЕ се прави само по "
+                "Техническа спецификация — изискванията към съдържанието му "
+                "са в тези документи. Качи ги в слот 1, ако поръчката ги има."
+            )
+            plan_allowed = st.checkbox(
+                "Поръчката няма такива документи / продължи с наличните",
+                key="confirm_incomplete_tender",
+            )
     if st.button("📋 Генерирай план", use_container_width=True,
-                 disabled=st.session_state.tender_text is None):
+                 disabled=not plan_allowed):
         tender_text = st.session_state.tender_text
         if len(tender_text) > config.PLANNER_CONTEXT_CHARS:
             st.warning(

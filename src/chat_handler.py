@@ -56,12 +56,50 @@ def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
     combined = "\n\n".join(texts)
     # пази се на диск → tender-ът оцелява рестарт на приложението
     tender_text_path().write_text(combined, encoding="utf-8")
+    tender_files_path().write_text(
+        json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
+    )
     return total, combined, document_indexer.pop_warnings()
 
 
 def tender_text_path() -> Path:
     config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     return config.PROCESSED_DIR / "_current_tender.txt"
+
+
+def tender_files_path() -> Path:
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return config.PROCESSED_DIR / "_tender_files.json"
+
+
+# Категории документи, нужни за правилен план („няма как да се създаде
+# правилно ТП само по Техническа спецификация“ — изискванията към
+# съдържанието му са в Документацията/Образеца/Методиката)
+_TENDER_DOC_CATEGORIES = {
+    "Документация/Указания към участниците": ("документац", "указани"),
+    "Образец на техническото предложение": ("образец",),
+    "Методика за оценка": ("методика",),
+}
+
+
+def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
+    """Връща списък от липсващи категории тръжни документи (по имена на файлове).
+
+    Празен списък = всичко нужно за структурата на ТП изглежда налично.
+    Евристика по имена — файл с друго име може да съдържа същото съдържание,
+    затова резултатът е предупреждение, не блокада.
+    """
+    if file_names is None:
+        path = tender_files_path()
+        file_names = (
+            json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        )
+    lowered = [n.lower() for n in file_names]
+    missing = []
+    for label, keywords in _TENDER_DOC_CATEGORIES.items():
+        if not any(k in name for k in keywords for name in lowered):
+            missing.append(label)
+    return missing
 
 
 def load_tender_text() -> str | None:

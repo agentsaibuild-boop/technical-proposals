@@ -43,3 +43,7 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# Бенчмарк артефакти (съдържат проектни данни)
+benchmark/run_manifest*.json
+benchmark/scoring_sheet_*.xlsx

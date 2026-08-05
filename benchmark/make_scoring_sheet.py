@@ -140,6 +140,30 @@ def build(prefill: bool) -> Path:
     ws.add_data_validation(dv_sev)
     dv_sev.add("E2:E100")
 
+    # --- Твърдения (claim-level проверка) ----------------------------------
+    ws = wb.create_sheet("Твърдения")
+    headers = [
+        "ID", "Раздел", "Генерирано твърдение",
+        "Тип (високорисково/извадка)", "Цитат",
+        "Локацията валидна (да/не)", "Източникът подкрепя (да/не)",
+        "Приложимо за текущия обект (да/не)", "Проверил", "Бележки",
+    ]
+    for c, h in enumerate(headers, start=1):
+        ws.cell(row=1, column=c, value=h)
+    _style_header(ws, len(headers))
+    _set_widths(ws, [8, 8, 55, 16, 35, 14, 14, 16, 14, 30])
+    dv_ctype = DataValidation(
+        type="list", formula1='"високорисково,извадка"', allow_blank=True)
+    dv_yn2 = DataValidation(type="list", formula1=YESNO, allow_blank=True)
+    ws.add_data_validation(dv_ctype)
+    ws.add_data_validation(dv_yn2)
+    dv_ctype.add("D2:D1000")
+    for col in ("F", "G", "H"):
+        dv_yn2.add(f"{col}2:{col}1000")
+    ws.cell(row=1, column=12,
+            value="Проверяват се ВСИЧКИ високорискови твърдения + извадка от "
+                  "≥30 обикновени (виж PROTOCOL §4).")
+
     # --- Факти -------------------------------------------------------------
     ws = wb.create_sheet("Факти")
     headers = ["Факт", "Одобрена стойност", "Вярна (да/не)",
@@ -169,15 +193,24 @@ def build(prefill: bool) -> Path:
         ("Задължителни, отговорени изцяло",
          f'=IFERROR(COUNTIFS({R}!B:B,"mandatory",{R}!I:I,"изцяло")/'
          f'COUNTIF({R}!B:B,"mandatory"),"—")', "100%"),
-        ("Твърдения, подкрепени с доказателства",
+        ("Изисквания с подкрепен отговор (ниво изискване)",
          f'=IFERROR(COUNTIF({R}!J:J,"да")/'
-         f'(COUNTIF({R}!J:J,"да")+COUNTIF({R}!J:J,"не")),"—")', ">95%"),
+         f'(COUNTIF({R}!J:J,"да")+COUNTIF({R}!J:J,"не")),"—")', "—"),
+        ("Подкрепени твърдения (ниво твърдение, извадка)",
+         '=IFERROR(COUNTIF(Твърдения!G:G,"да")/'
+         '(COUNTIF(Твърдения!G:G,"да")+COUNTIF(Твърдения!G:G,"не")),"—")',
+         ">95%"),
+        ("Неприложими твърдения от минали оферти",
+         '=COUNTIF(Твърдения!H:H,"не")', "0"),
         ("Изисквания в противоречие с текста",
          f'=COUNTIF({R}!I:I,"противоречи")', "0"),
         ("Раздели с тежки корекции",
          '=COUNTIF(Раздели!E:E,"тежка")', "0"),
         ("Общо време за корекции (мин)",
          "=SUM(Раздели!F:F)", "—"),
+        ("Спестено експертно време",
+         "=IFERROR(1-((SUM(Раздели!F:F)+Поръчка!B12)/60)/Поръчка!B13,\"—\")",
+         ">50%"),
         ("Неверни факти в регистъра",
          '=COUNTIF(Факти!C:C,"не")', "0"),
     ]

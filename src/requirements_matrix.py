@@ -173,6 +173,7 @@ def _extract_piece(doc_name: str, piece: str, offset: int,
         }],
         max_tokens=12000,
         temperature=0.1,
+        role="planner",
     )
     if anthropic_client.last_meta.get("truncated"):
         if len(piece) <= MIN_CHUNK_CHARS:
@@ -277,6 +278,7 @@ def map_to_plan(requirements: list[Requirement], plan) -> list[Requirement]:
             }],
             max_tokens=8000,
             temperature=0.1,
+            role="planner",
         )
         if anthropic_client.last_meta.get("truncated"):
             raise ValueError(

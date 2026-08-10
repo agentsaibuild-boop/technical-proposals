@@ -190,6 +190,7 @@ def review_section(
             ],
             max_tokens=config.REVIEWER_MAX_TOKENS,
             temperature=0.0,
+            role="reviewer",
         )
     except anthropic_client.BudgetExceededError:
         raise

@@ -95,6 +95,7 @@ def plan_proposal(
         messages=[{"role": "user", "content": user_message}],
         max_tokens=config.PLANNER_MAX_TOKENS,
         temperature=0.2,
+        role="planner",
     )
 
     # суровият отговор се пази — при проблем с парсването се дебъгва без нов API call

@@ -147,6 +147,20 @@ with st.sidebar:
         f"~${anthropic_client.estimated_cost():.2f} "
         f"(лимит ${config.MAX_BUDGET_USD:.0f})"
     )
+    breakdown = anthropic_client.cost_breakdown()
+    if breakdown:
+        _ROLE_LABELS = {
+            "planner": "Планер", "writer": "Писар",
+            "reviewer": "Проверител", "general": "Друго",
+        }
+        st.caption(
+            " · ".join(
+                f"{_ROLE_LABELS.get(role, role)} ${cost:.2f}"
+                for role, cost in sorted(
+                    breakdown.items(), key=lambda kv: -kv[1]
+                )
+            )
+        )
 
 
 # ---------------------------------------------------------------------------

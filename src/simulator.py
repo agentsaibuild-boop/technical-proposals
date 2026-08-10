@@ -34,6 +34,8 @@ def simulate(system: str, messages: list[dict], max_tokens: int) -> str:
     user = str(messages[-1].get("content", "")) if messages else ""
     if "генерирай детайлен план" in system:
         return _plan()
+    if "експерт редактор" in system:
+        return "[]"  # без кръпки → извикващият пада към пълно пренаписване
     if "експерт писар" in system:
         return _section(user)
     if "независим reviewer" in system:

@@ -120,6 +120,7 @@ def propose(documents: list[tuple[str, str]],
         messages=[{"role": "user", "content": "\n".join(parts)}],
         max_tokens=6000,
         temperature=0.1,
+        role="planner",
     )
     facts = parse_proposed(raw)
     save(facts)

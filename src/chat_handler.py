@@ -25,7 +25,7 @@ from . import (
 )
 from .anthropic_client import BudgetExceededError
 from .citation_checker import CitationIssue
-from .proposal_writer import WrittenSection, write_section
+from .proposal_writer import WrittenSection, revise_with_patches, write_section
 from .section_planner import Section, plan_proposal
 
 log = logging.getLogger(__name__)
@@ -405,10 +405,15 @@ def write_one_section(section: Section) -> SectionReport:
     issues = _check(written, retrieved)
     while issues and revisions < config.MAX_REVISION_ROUNDS:
         feedback = citation_checker.format_feedback(issues)
-        written = write_section(
-            section, retrieved, previous_text=written.text, feedback=feedback,
-            requirements=req_texts,
-        )
+        # първо кръпки (плаща се само поправеното), при провал — пълен rewrite
+        patched = revise_with_patches(written, retrieved, feedback)
+        if patched is not None:
+            written = patched
+        else:
+            written = write_section(
+                section, retrieved, previous_text=written.text,
+                feedback=feedback, requirements=req_texts,
+            )
         revisions += 1
         issues = _check(written, retrieved)
 

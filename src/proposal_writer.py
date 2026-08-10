@@ -38,6 +38,102 @@ WRITER_SYSTEM_PROMPT = f"""Ти си експерт писар на технич
 - Целеви обем: {{target_pages}} страници (~{{target_chars}} символа)
 """
 
+PATCH_SYSTEM_PROMPT = f"""Ти си експерт редактор на технически предложения за строителни поръчки в България.
+Получаваш ТЕКСТ на раздел, ИЗТОЧНИЦИ и ЗАБЕЛЕЖКИ от reviewer.
+Поправи САМО проблемните места — НЕ пренаписвай целия раздел.
+
+ПРАВИЛА:
+1. За всяка забележка върни една кръпка: {{"quote": "<ТОЧЕН откъс от текста — копиран дословно, символ по символ>", "replacement": "<поправеният откъс>"}}
+2. quote трябва да съществува ДОСЛОВНО в текста (ще се замества машинно) — включи достатъчно контекст, за да е уникален
+3. В replacement: добави цитат [източник: <име_на_файл>, стр. <N>] от подадените ИЗТОЧНИЦИ, или замени твърдението с {config.CITATION_PLACEHOLDER}, ако няма източник
+4. НИКОГА не измисляй източник или страница — цитирай само от списъка, с точното име
+5. Отговори САМО с JSON масив от кръпки, без друг текст
+"""
+
+
+@dataclass
+class PatchResult:
+    """Резултат от кръпкова ревизия (за логове/тестове)."""
+    applied: int
+    failed_quotes: list[str]
+
+
+def apply_patches(text: str, patches: list[dict]) -> tuple[str, PatchResult]:
+    """Прилага кръпки чрез точна замяна на подниз (всяка по веднъж).
+
+    Кръпка, чийто quote не се намира дословно в текста, се пропуска и се
+    докладва — при такъв провал се пада обратно към пълно пренаписване.
+    """
+    applied = 0
+    failed: list[str] = []
+    for patch in patches:
+        quote = str(patch.get("quote", ""))
+        replacement = str(patch.get("replacement", ""))
+        if quote and quote in text:
+            text = text.replace(quote, replacement, 1)
+            applied += 1
+        else:
+            failed.append(quote)
+    return text, PatchResult(applied=applied, failed_quotes=failed)
+
+
+def revise_with_patches(
+    written: WrittenSection,
+    retrieved: dict[str, list[RetrievedChunk]],
+    feedback: str,
+) -> WrittenSection | None:
+    """Кръпкова ревизия: поправя само проблемните абзаци (много по-евтино
+    от пълно пренаписване — не плащаме повторно изхода на целия раздел).
+
+    Returns:
+        Нов WrittenSection, или None при провал (непарсваем JSON / ненамерен
+        quote) — тогава извикващият пада обратно към пълен write_section().
+    """
+    user_content = (
+        f"ТЕКСТ НА РАЗДЕЛ {written.section.index} „{written.section.title}“:\n\n"
+        f"{written.text}\n\n"
+        f"ИЗТОЧНИЦИ:\n\n{_format_sources(retrieved)}\n\n"
+        f"ЗАБЕЛЕЖКИ ОТ REVIEWER:\n{feedback}"
+    )
+    try:
+        raw = anthropic_client.complete(
+            system=PATCH_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_content}],
+            max_tokens=4000,
+            temperature=0.1,
+            role="writer",
+        )
+        patches = anthropic_client.extract_json_array(raw)
+    except anthropic_client.BudgetExceededError:
+        raise
+    except Exception as exc:
+        log.warning("Кръпковата ревизия се провали (%s) — пълно пренаписване", exc)
+        return None
+
+    if not patches:
+        # reviewer имаше забележки, но редакторът не върна кръпки —
+        # не приемаме мълчаливо стария текст за поправен
+        log.warning("Редакторът не върна кръпки — пълно пренаписване")
+        return None
+
+    new_text, result = apply_patches(written.text, patches)
+    if result.failed_quotes:
+        log.warning(
+            "%d кръпки с ненамерен quote (напр. „%.60s“) — пълно пренаписване",
+            len(result.failed_quotes), result.failed_quotes[0],
+        )
+        return None
+
+    log.info("Раздел %d: %d кръпки приложени", written.section.index, result.applied)
+    sources_used = sorted({m.group(1).strip() for m in CITATION_RE.finditer(new_text)})
+    return WrittenSection(
+        section=written.section,
+        text=new_text,
+        sources_used=sources_used,
+        placeholder_count=new_text.count(config.CITATION_PLACEHOLDER),
+    )
+
+
 _GROUP_LABELS = {
     "facts": "РЕГИСТЪР НА ФАКТИТЕ (одобрени канонични стойности — с приоритет)",
     "tender": "ТЕКУЩА ТРЪЖНА ДОКУМЕНТАЦИЯ",
@@ -126,6 +222,7 @@ def write_section(
         messages=[{"role": "user", "content": "".join(user_parts)}],
         max_tokens=config.WRITER_MAX_TOKENS,
         temperature=0.3,
+        role="writer",
     ).strip()
 
     sources_used = sorted({m.group(1).strip() for m in CITATION_RE.finditer(text)})

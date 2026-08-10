@@ -20,6 +20,9 @@ _client: Anthropic | None = None
 # Натрупан usage за процеса (сесията)
 usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
 
+# Usage по роли — за breakdown на разходите (планер/писар/одитор/...)
+usage_by_role: dict[str, dict] = {}
+
 # Метаданни от последния отговор (stop_reason, request id)
 last_meta: dict = {"stop_reason": None, "request_id": None, "truncated": False}
 
@@ -28,12 +31,69 @@ class BudgetExceededError(RuntimeError):
     """Достигнат е MAX_BUDGET_USD — по-нататъшни API заявки са спрени."""
 
 
+# Цени USD/MTok (input, output) по семейство модели
+MODEL_PRICES = {
+    "haiku": (1.0, 5.0),
+    "sonnet": (3.0, 15.0),
+    "opus": (5.0, 25.0),
+}
+
+
+def _prices_for(model: str) -> tuple[float, float]:
+    low = (model or "").lower()
+    for family, prices in MODEL_PRICES.items():
+        if family in low:
+            return prices
+    return (config.PRICE_INPUT_PER_MTOK, config.PRICE_OUTPUT_PER_MTOK)
+
+
+def resolve_model(role: str) -> str:
+    """Моделът за дадена роля (reviewer → Haiku; останалите → основния)."""
+    if config.OPENROUTER_API_KEY:
+        if role == "reviewer":
+            return config.OPENROUTER_REVIEWER_MODEL
+        return config.OPENROUTER_MODEL
+    if role == "reviewer":
+        return config.REVIEWER_MODEL
+    return config.ANTHROPIC_MODEL
+
+
+def _record_usage(role: str, model: str, in_tok: int, out_tok: int) -> None:
+    usage["calls"] += 1
+    usage["input_tokens"] += in_tok
+    usage["output_tokens"] += out_tok
+    entry = usage_by_role.setdefault(
+        role, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "model": model}
+    )
+    entry["calls"] += 1
+    entry["input_tokens"] += in_tok
+    entry["output_tokens"] += out_tok
+    entry["model"] = model
+
+
 def estimated_cost() -> float:
-    """Приблизителна цена (USD) на направените до момента заявки."""
+    """Приблизителна цена (USD) — по роли, с цените на съответния модел."""
+    if usage_by_role:
+        total = 0.0
+        for entry in usage_by_role.values():
+            p_in, p_out = _prices_for(entry.get("model", ""))
+            total += (entry["input_tokens"] / 1_000_000 * p_in
+                      + entry["output_tokens"] / 1_000_000 * p_out)
+        return total
     return (
         usage["input_tokens"] / 1_000_000 * config.PRICE_INPUT_PER_MTOK
         + usage["output_tokens"] / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
     )
+
+
+def cost_breakdown() -> dict[str, float]:
+    """{роля: USD} за показване в UI."""
+    out: dict[str, float] = {}
+    for role, entry in usage_by_role.items():
+        p_in, p_out = _prices_for(entry.get("model", ""))
+        out[role] = (entry["input_tokens"] / 1_000_000 * p_in
+                     + entry["output_tokens"] / 1_000_000 * p_out)
+    return out
 
 
 def get_client() -> Anthropic:
@@ -65,8 +125,13 @@ def complete(
     messages: list[dict],
     max_tokens: int = 4000,
     temperature: float = 0.3,
+    role: str = "general",
 ) -> str:
-    """Извиква Anthropic API и връща текстовия отговор.
+    """Извиква AI и връща текстовия отговор.
+
+    Args:
+        role: определя модела ("reviewer" → Haiku; останалите → основния)
+            и групира разходите за breakdown-а.
 
     Raises:
         BudgetExceededError: ако натрупаната цена + консервативната цена на
@@ -76,15 +141,17 @@ def complete(
     if config.SIMULATION_MODE:
         from . import simulator
 
-        usage["calls"] += 1
+        _record_usage(role, "simulation", 0, 0)
         last_meta["stop_reason"] = "end_turn"
         last_meta["request_id"] = "simulated"
         last_meta["truncated"] = False
         return simulator.simulate(system, messages, max_tokens)
 
     if config.OPENROUTER_API_KEY:
-        return _complete_openrouter(system, messages, max_tokens, temperature)
+        return _complete_openrouter(system, messages, max_tokens, temperature,
+                                    role)
 
+    model = resolve_model(role)
     cost = estimated_cost()
     reserve = worst_case_call_cost(system, messages, max_tokens)
     if cost + reserve > config.MAX_BUDGET_USD:
@@ -95,16 +162,15 @@ def complete(
         )
 
     response = get_client().messages.create(
-        model=config.ANTHROPIC_MODEL,
+        model=model,
         system=system,
         messages=messages,
         max_tokens=max_tokens,
         temperature=temperature,
     )
 
-    usage["calls"] += 1
-    usage["input_tokens"] += response.usage.input_tokens
-    usage["output_tokens"] += response.usage.output_tokens
+    _record_usage(role, model, response.usage.input_tokens,
+                  response.usage.output_tokens)
     last_meta["stop_reason"] = response.stop_reason
     last_meta["request_id"] = getattr(response, "_request_id", None)
     last_meta["truncated"] = response.stop_reason == "max_tokens"
@@ -124,7 +190,8 @@ def complete(
 
 
 def _complete_openrouter(
-    system: str, messages: list[dict], max_tokens: int, temperature: float
+    system: str, messages: list[dict], max_tokens: int, temperature: float,
+    role: str = "general",
 ) -> str:
     """Изпраща заявката през openrouter.ai вместо Anthropic API.
 
@@ -135,7 +202,8 @@ def _complete_openrouter(
     """
     import httpx
 
-    if not config.OPENROUTER_MODEL.endswith(":free"):
+    model = resolve_model(role)
+    if not model.endswith(":free"):
         cost = estimated_cost()
         reserve = worst_case_call_cost(system, messages, max_tokens)
         if cost + reserve > config.MAX_BUDGET_USD:
@@ -146,7 +214,7 @@ def _complete_openrouter(
             )
 
     payload = {
-        "model": config.OPENROUTER_MODEL,
+        "model": model,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "messages": [{"role": "system", "content": system}]
@@ -170,10 +238,9 @@ def _complete_openrouter(
         raise RuntimeError(f"OpenRouter грешка: {str(data['error'])[:300]}")
 
     choice = data["choices"][0]
-    usage["calls"] += 1
     u = data.get("usage") or {}
-    usage["input_tokens"] += int(u.get("prompt_tokens", 0))
-    usage["output_tokens"] += int(u.get("completion_tokens", 0))
+    _record_usage(role, model, int(u.get("prompt_tokens", 0)),
+                  int(u.get("completion_tokens", 0)))
     last_meta["stop_reason"] = choice.get("finish_reason")
     last_meta["request_id"] = data.get("id")
     last_meta["truncated"] = choice.get("finish_reason") == "length"

@@ -35,6 +35,14 @@ OPENROUTER_MODEL = os.getenv(
     "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
 )
 
+# --- Модели по роли (cost optimization по ревюто) --------------------------
+# Писането и планирането остават на скъпия модел; одиторът (constrained JSON
+# проверка, не проза) върви на Haiku — ⅓ от цената. Override през .env.
+REVIEWER_MODEL = os.getenv("REVIEWER_MODEL", "claude-haiku-4-5")
+OPENROUTER_REVIEWER_MODEL = os.getenv(
+    "OPENROUTER_REVIEWER_MODEL", "anthropic/claude-haiku-4.5"
+)
+
 WRITER_MAX_TOKENS = 8000
 PLANNER_MAX_TOKENS = 16000
 REVIEWER_MAX_TOKENS = 2000

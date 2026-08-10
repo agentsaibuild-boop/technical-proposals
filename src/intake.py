@@ -139,6 +139,7 @@ def analyze(documents: list[tuple[str, str]]) -> IntakeResult:
         messages=[{"role": "user", "content": "\n".join(parts)}],
         max_tokens=3000,
         temperature=0.1,
+        role="planner",
     )
     result = parse_analysis(raw)
     save_result(result)

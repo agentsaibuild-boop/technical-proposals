@@ -99,16 +99,24 @@ def _intake(user: str) -> str:
     classifications = []
     for name in _FILE_RE.findall(user):
         low = name.lower()
+        # редът има значение: „Изисквания към ТП“ съдържа и „предложение“
         if "специфика" in low:
             cls = "tehnicheska_specifikacia"
+        elif "методика" in low or "съотношение" in low:
+            cls = "metodika"
+        elif "разясн" in low or "коридж" in low:
+            cls = "raziasnenia"
+        elif "договор" in low:
+            cls = "dogovor"
+        elif ("изисквания" in low or "документац" in low or "указани" in low
+              or "параметри" in low):
+            cls = "dokumentacia_ukazania"
+        elif "ксс" in low or "количествен" in low:
+            cls = "kss"
+        elif "чертеж" in low or "ситуац" in low:
+            cls = "chertezhi"
         elif "образец" in low or "предложение" in low:
             cls = "obrazec_tp"
-        elif "методика" in low:
-            cls = "metodika"
-        elif "документац" in low or "указани" in low:
-            cls = "dokumentacia_ukazania"
-        elif "график" in low:
-            cls = "drugo"
         else:
             cls = "drugo"
         classifications.append(

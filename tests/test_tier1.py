@@ -84,12 +84,14 @@ def test_strip_citations_removes_tags_keeps_placeholder():
 
 def test_clean_export_blocked_when_unverified(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     with pytest.raises(UnverifiedExportError):
         export([_report(verified=False)], mode="clean")
 
 
 def test_clean_export_allowed_with_explicit_approval(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     path = export([_report(verified=False)], mode="clean",
                   approved_despite_issues=True)
     assert path.exists()
@@ -98,12 +100,14 @@ def test_clean_export_allowed_with_explicit_approval(tmp_path, monkeypatch):
 
 def test_clean_export_allowed_when_all_verified(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     path = export([_report(verified=True)], mode="clean")
     assert path.exists()
 
 
 def test_draft_export_always_allowed(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     path = export([_report(verified=False)], mode="draft")
     assert path.exists()
     assert "rabotna" in path.name
@@ -113,6 +117,7 @@ def test_clean_docx_contains_no_citation_tags(tmp_path, monkeypatch):
     import docx
 
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     path = export([_report(verified=True)], mode="clean")
     full_text = "\n".join(p.text for p in docx.Document(str(path)).paragraphs)
     assert "[източник:" not in full_text

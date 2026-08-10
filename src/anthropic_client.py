@@ -128,10 +128,22 @@ def _complete_openrouter(
 ) -> str:
     """Изпраща заявката през openrouter.ai вместо Anthropic API.
 
-    Бюджетният лимит не се прилага (безплатните модели са $0; платените се
-    таксуват от OpenRouter). Токените се броят за статистика.
+    За ПЛАТЕНИ модели (без ':free') бюджетният лимит важи както при
+    Anthropic — цената се оценява по конфигурираните тарифи (точни за
+    Claude Sonnet; приблизителни за други модели). Безплатните модели
+    не се ограничават.
     """
     import httpx
+
+    if not config.OPENROUTER_MODEL.endswith(":free"):
+        cost = estimated_cost()
+        reserve = worst_case_call_cost(system, messages, max_tokens)
+        if cost + reserve > config.MAX_BUDGET_USD:
+            raise BudgetExceededError(
+                f"Бюджетен лимит (OpenRouter): изразходвани ~${cost:.2f}, "
+                f"следващата заявка може да струва до ~${reserve:.2f}, лимитът "
+                f"е ${config.MAX_BUDGET_USD:.2f}. Увеличи MAX_BUDGET_USD в .env."
+            )
 
     payload = {
         "model": config.OPENROUTER_MODEL,

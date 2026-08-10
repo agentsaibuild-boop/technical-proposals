@@ -32,7 +32,7 @@ def test_dedupe_removes_overlap_duplicates():
     assert [r.req_id for r in unique] == ["R-001", "R-003"]
 
 
-def test_extraction_rejects_truncated_response(monkeypatch):
+def test_extraction_minimal_chunk_still_fails_closed(monkeypatch):
     from src import anthropic_client
 
     monkeypatch.setattr(
@@ -40,8 +40,30 @@ def test_extraction_rejects_truncated_response(monkeypatch):
         lambda **kw: '[{"text": "нещо", "type": "mandatory", "weight": null, "location": "x"}',
     )
     monkeypatch.setitem(anthropic_client.last_meta, "truncated", True)
-    with pytest.raises(ValueError, match="отрязано"):
+    with pytest.raises(ValueError, match="прелива"):
         rm.extract_from_document("ТС.docx", "текст", 0)
+
+
+def test_extraction_autosplits_on_truncation(monkeypatch):
+    from src import anthropic_client
+
+    calls = []
+
+    def fake_complete(**kw):
+        content = kw["messages"][0]["content"]
+        calls.append(len(content))
+        # големите части преливат; малките успяват
+        if len(content) > 12_000:
+            anthropic_client.last_meta["truncated"] = True
+            return "["
+        anthropic_client.last_meta["truncated"] = False
+        return '[{"text": "изискване ' + str(len(calls)) + '", "type": "mandatory", "weight": null, "location": "x"}]'
+
+    monkeypatch.setattr(anthropic_client, "complete", fake_complete)
+    reqs = rm.extract_from_document("ТС.docx", "х" * 20_000, 0)
+    assert len(reqs) >= 2  # разделено и извлечено от всяка половина
+    assert any(c > 12_000 for c in calls)  # първо е опитано цялото
+    assert all(r.rtype == "mandatory" for r in reqs)
 
 
 def test_extraction_overlap_windows_cover_whole_document(monkeypatch):

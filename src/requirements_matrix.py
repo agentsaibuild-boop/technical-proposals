@@ -156,35 +156,56 @@ def dedupe(requirements: list[Requirement]) -> list[Requirement]:
     return unique
 
 
+# под този размер отрязан отговор вече е грешка, не повод за делене
+MIN_CHUNK_CHARS = 4_000
+
+
+def _extract_piece(doc_name: str, piece: str, offset: int,
+                   start_index: int) -> list[Requirement]:
+    """Извлича от една част; при отрязан отговор се дели наполовина и опитва
+    отново (рекурсивно). Fail-closed чак когато и минимална част прелива."""
+    raw = anthropic_client.complete(
+        system=EXTRACT_SYSTEM_PROMPT,
+        messages=[{
+            "role": "user",
+            "content": f"ДОКУМЕНТ: {doc_name}"
+                       f" (част от символ {offset})\n\n{piece}",
+        }],
+        max_tokens=12000,
+        temperature=0.1,
+    )
+    if anthropic_client.last_meta.get("truncated"):
+        if len(piece) <= MIN_CHUNK_CHARS:
+            raise ValueError(
+                f"Извличането от „{doc_name}“ (част от символ {offset}) "
+                "прелива дори при минимален размер на частта — провери "
+                "документа."
+            )
+        mid = len(piece) // 2
+        log.info("Част от „%s“ прелива — деля я на две (%d символа)",
+                 doc_name, len(piece))
+        left = _extract_piece(doc_name, piece[: mid + 1_000], offset,
+                              start_index)
+        right = _extract_piece(doc_name, piece[mid - 1_000 :], offset + mid,
+                               start_index + len(left))
+        return left + right
+    return parse_extracted(raw, doc_name, start_index)
+
+
 def extract_from_document(doc_name: str, doc_text: str,
                           start_index: int) -> list[Requirement]:
     """Извлича изискванията от един документ (застъпени части при голям обем).
 
-    Fail-closed: отрязан по max_tokens отговор спира извличането с грешка —
-    непълен списък НЕ се приема мълчаливо.
+    Плътни части, чийто списък с изисквания прелива max_tokens, се делят
+    автоматично наполовина и се извличат на две (рекурсивно) — не се приема
+    непълен списък и не се изисква ръчна намеса.
     """
     requirements: list[Requirement] = []
     step = EXTRACT_CHUNK_CHARS - EXTRACT_OVERLAP_CHARS
     for offset in range(0, len(doc_text), step):
         part = doc_text[offset : offset + EXTRACT_CHUNK_CHARS]
-        raw = anthropic_client.complete(
-            system=EXTRACT_SYSTEM_PROMPT,
-            messages=[{
-                "role": "user",
-                "content": f"ДОКУМЕНТ: {doc_name}"
-                           f" (част от символ {offset})\n\n{part}",
-            }],
-            max_tokens=12000,
-            temperature=0.1,
-        )
-        if anthropic_client.last_meta.get("truncated"):
-            raise ValueError(
-                f"Извличането от „{doc_name}“ (част от символ {offset}) е "
-                "отрязано по max_tokens — списъкът би бил непълен. Пусни "
-                "извличането отново; при повторение раздели документа."
-            )
-        requirements += parse_extracted(
-            raw, doc_name, start_index + len(requirements)
+        requirements += _extract_piece(
+            doc_name, part, offset, start_index + len(requirements)
         )
         if offset + EXTRACT_CHUNK_CHARS >= len(doc_text):
             break

@@ -37,13 +37,28 @@ log = logging.getLogger(__name__)
 
 
 def save_uploads(uploaded_files, subdir: str) -> list[Path]:
-    """Записва Streamlit UploadedFile обекти в uploads/<subdir>/."""
+    """Записва Streamlit UploadedFile обекти в uploads/<subdir>/.
+
+    Ако файлът е заключен (отворен в Word/преглед), но на диска вече лежи
+    копие със същото съдържание — ползва се то, вместо да гърми.
+    """
     target = config.UPLOADS_DIR / subdir
     target.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for uf in uploaded_files or []:
         path = target / uf.name
-        path.write_bytes(uf.getbuffer())
+        data = bytes(uf.getbuffer())
+        try:
+            path.write_bytes(data)
+        except PermissionError:
+            if path.exists() and path.read_bytes() == data:
+                log.info("Файлът е заключен, но идентичен — ползвам го: %s",
+                         path.name)
+            else:
+                raise PermissionError(
+                    f"„{uf.name}“ е отворен в друга програма (Word/преглед). "
+                    "Затвори я и опитай отново."
+                )
         paths.append(path)
     return paths
 

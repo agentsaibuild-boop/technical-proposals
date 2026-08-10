@@ -82,6 +82,9 @@ def complete(
         last_meta["truncated"] = False
         return simulator.simulate(system, messages, max_tokens)
 
+    if config.OPENROUTER_API_KEY:
+        return _complete_openrouter(system, messages, max_tokens, temperature)
+
     cost = estimated_cost()
     reserve = worst_case_call_cost(system, messages, max_tokens)
     if cost + reserve > config.MAX_BUDGET_USD:
@@ -113,6 +116,58 @@ def complete(
         )
 
     return "".join(block.text for block in response.content if hasattr(block, "text"))
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter (OpenAI-съвместим протокол; вкл. безплатни модели)
+# ---------------------------------------------------------------------------
+
+
+def _complete_openrouter(
+    system: str, messages: list[dict], max_tokens: int, temperature: float
+) -> str:
+    """Изпраща заявката през openrouter.ai вместо Anthropic API.
+
+    Бюджетният лимит не се прилага (безплатните модели са $0; платените се
+    таксуват от OpenRouter). Токените се броят за статистика.
+    """
+    import httpx
+
+    payload = {
+        "model": config.OPENROUTER_MODEL,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "messages": [{"role": "system", "content": system}]
+        + [{"role": m["role"], "content": str(m["content"])} for m in messages],
+    }
+    response = httpx.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=600,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"OpenRouter грешка {response.status_code}: {response.text[:300]}"
+        )
+    data = response.json()
+    if "error" in data:
+        raise RuntimeError(f"OpenRouter грешка: {str(data['error'])[:300]}")
+
+    choice = data["choices"][0]
+    usage["calls"] += 1
+    u = data.get("usage") or {}
+    usage["input_tokens"] += int(u.get("prompt_tokens", 0))
+    usage["output_tokens"] += int(u.get("completion_tokens", 0))
+    last_meta["stop_reason"] = choice.get("finish_reason")
+    last_meta["request_id"] = data.get("id")
+    last_meta["truncated"] = choice.get("finish_reason") == "length"
+    if last_meta["truncated"]:
+        log.warning("OpenRouter отговорът е отрязан по max_tokens=%d", max_tokens)
+    return choice["message"]["content"] or ""
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,51 @@
+"""Тест за OpenRouter маршрутизацията (без реални заявки)."""
+
+from unittest.mock import MagicMock, patch
+
+from src import anthropic_client, config
+
+
+def test_openrouter_branch_formats_payload(monkeypatch):
+    monkeypatch.setattr(config, "SIMULATION_MODE", False)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setattr(config, "OPENROUTER_MODEL", "test/model:free")
+
+    fake = MagicMock()
+    fake.status_code = 200
+    fake.json.return_value = {
+        "id": "req-1",
+        "choices": [{"message": {"content": "отговор"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    with patch("httpx.post", return_value=fake) as post:
+        out = anthropic_client.complete(
+            system="системен промпт",
+            messages=[{"role": "user", "content": "въпрос"}],
+            max_tokens=100,
+        )
+    assert out == "отговор"
+    payload = post.call_args.kwargs["json"]
+    assert payload["model"] == "test/model:free"
+    assert payload["messages"][0] == {"role": "system",
+                                      "content": "системен промпт"}
+    assert payload["messages"][1]["content"] == "въпрос"
+    assert anthropic_client.last_meta["truncated"] is False
+
+
+def test_openrouter_truncation_flagged(monkeypatch):
+    monkeypatch.setattr(config, "SIMULATION_MODE", False)
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "sk-or-test")
+
+    fake = MagicMock()
+    fake.status_code = 200
+    fake.json.return_value = {
+        "choices": [{"message": {"content": "непълен"},
+                     "finish_reason": "length"}],
+        "usage": {},
+    }
+    with patch("httpx.post", return_value=fake):
+        anthropic_client.complete(system="s",
+                                  messages=[{"role": "user", "content": "в"}],
+                                  max_tokens=10)
+    assert anthropic_client.last_meta["truncated"] is True

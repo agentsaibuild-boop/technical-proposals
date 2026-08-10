@@ -25,6 +25,16 @@ ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 # процеса, НЕ тест за качество. Виж src/simulator.py.
 SIMULATION_MODE = os.getenv("SIMULATION_MODE", "").lower() in ("1", "true", "yes")
 
+# OpenRouter режим: реални AI отговори през openrouter.ai (вкл. безплатни
+# модели). Активира се, когато OPENROUTER_API_KEY е зададен в .env.
+# ⚠️ Безплатните модели са по-слаби за дълъг български технически текст и
+# документите минават през допълнителна трета страна. Не е валидно за
+# бенчмарка (той изисква claude-sonnet-4-6).
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_MODEL = os.getenv(
+    "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+)
+
 WRITER_MAX_TOKENS = 8000
 PLANNER_MAX_TOKENS = 16000
 REVIEWER_MAX_TOKENS = 2000

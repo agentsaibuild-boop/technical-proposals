@@ -42,7 +42,7 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
     # tender-ът се възстановява от диска — рестарт не изисква повторно качване
     st.session_state.tender_text = chat_handler.load_tender_text()
-    st.session_state.plan = None
+    st.session_state.plan = chat_handler.load_plan()
     st.session_state.reports = None
     st.session_state.export_path = None
     if st.session_state.tender_text:
@@ -372,6 +372,7 @@ with col_plan:
                     f"Готов план: **{len(plan)} раздела**, ~{total_pages:.0f} страници. "
                     "Прегледай таблицата. Ако искаш промени — напиши ги в чата и ще "
                     "прегенерирам плана. Ако е ОК — натисни „Напиши разделите“.")
+                st.rerun()
             except Exception as exc:
                 st.error(f"Грешка при планиране: {exc}")
 

@@ -312,6 +312,11 @@ def reindex_knowledge() -> tuple[int, list[str]]:
 # ---------------------------------------------------------------------------
 
 
+def _plan_path() -> Path:
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return config.PROCESSED_DIR / "_plan.json"
+
+
 def generate_plan(tender_text: str, feedback: str | None = None) -> list[Section]:
     plan = plan_proposal(
         tender_text,
@@ -319,7 +324,22 @@ def generate_plan(tender_text: str, feedback: str | None = None) -> list[Section
         intake_context=intake.build_planner_context(),
     )
     clear_checkpoints()  # нов план → старите checkpoint-и не важат
+    _plan_path().write_text(
+        json.dumps([vars(s) for s in plan], ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
     return plan
+
+
+def load_plan() -> list[Section] | None:
+    """Възстановява плана след рестарт на приложението (ако има)."""
+    path = _plan_path()
+    if not path.exists():
+        return None
+    try:
+        return [Section(**d) for d in json.loads(path.read_text(encoding="utf-8"))]
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------

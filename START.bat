@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-netstat -ano | findstr ":8501" | findstr "LISTENING" >nul 2>&1
+netstat -ano | findstr ":8501" | findstr "LISTENING"
 if %errorlevel%==0 (
     echo.
     echo  The app is ALREADY running - open http://localhost:8501 in your browser.
@@ -11,5 +11,5 @@ if %errorlevel%==0 (
 )
 echo Starting Technical Proposals Agent...
 echo Do NOT close this window while working - it is the server.
-.venv\Scripts\streamlit run app.py
+.venv\Scripts\python.exe -m streamlit run app.py
 pause

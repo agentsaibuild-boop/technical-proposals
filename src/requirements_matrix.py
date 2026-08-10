@@ -53,7 +53,7 @@ MAP_SYSTEM_PROMPT = """Ти си експерт по строителни тръ
 """
 
 # документи над този размер се извличат на части
-EXTRACT_CHUNK_CHARS = 60_000
+EXTRACT_CHUNK_CHARS = 30_000
 # застъпване между частите — изискване на границата се вижда цяло поне веднъж
 EXTRACT_OVERLAP_CHARS = 3_000
 # максимум изисквания в една mapping заявка (голяма поръчка → партиди)
@@ -174,7 +174,7 @@ def extract_from_document(doc_name: str, doc_text: str,
                 "content": f"ДОКУМЕНТ: {doc_name}"
                            f" (част от символ {offset})\n\n{part}",
             }],
-            max_tokens=8000,
+            max_tokens=12000,
             temperature=0.1,
         )
         if anthropic_client.last_meta.get("truncated"):

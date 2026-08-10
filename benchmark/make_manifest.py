@@ -63,7 +63,8 @@ def build_manifest() -> dict:
     docs = ("*.pdf", "*.docx", "*.xlsx")
     return {
         "commit_sha": _git_sha(),
-        "model": config.ANTHROPIC_MODEL,
+        "model": (f"openrouter:{config.OPENROUTER_MODEL}"
+                  if config.OPENROUTER_API_KEY else config.ANTHROPIC_MODEL),
         "run_started_at": datetime.now().isoformat(timespec="seconds"),
         "configuration": {
             "PLANNER_MAX_TOKENS": config.PLANNER_MAX_TOKENS,

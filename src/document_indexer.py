@@ -252,6 +252,14 @@ def get_collection(name: str):
     )
 
 
+def collection_count(name: str) -> int:
+    """Брой чанкове в колекция БЕЗ да зарежда embedding модела (за статус)."""
+    try:
+        return _chroma_client().get_collection(name).count()
+    except Exception:
+        return 0
+
+
 def reset_collection(name: str) -> None:
     """Изтрива и създава наново колекция (за текуща тръжна док./график)."""
     client = _chroma_client()

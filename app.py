@@ -1,4 +1,4 @@
-"""Streamlit chat — entry point за Technical Proposals Agent."""
+"""Streamlit entry point for the technical proposal application."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ elif config.OPENROUTER_API_KEY:
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-    # tender-ът се възстановява от диска — рестарт не изисква повторно качване
+    # Restore the tender from disk so restart does not require another upload.
     st.session_state.tender_text = chat_handler.load_tender_text()
     st.session_state.plan = chat_handler.load_plan()
     st.session_state.reports = None
@@ -66,7 +66,7 @@ def show_warnings(warnings: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sidebar — входни данни и индексиране
+# Sidebar: inputs and indexing
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
@@ -164,7 +164,7 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Статус на входа — видими липси, преди да се харчи
+# Input status: visible gaps before spending.
 # ---------------------------------------------------------------------------
 
 input_warnings = chat_handler.input_status()
@@ -180,7 +180,7 @@ else:
 
 
 # ---------------------------------------------------------------------------
-# Входно интервю — класификация на документите + въпроси (Tier 2)
+# Intake interview: document classification and questions (Tier 2)
 # ---------------------------------------------------------------------------
 
 from src import intake as intake_mod
@@ -238,7 +238,7 @@ if st.session_state.tender_text is not None:
 
 
 # ---------------------------------------------------------------------------
-# Матрица на изискванията + Регистър на фактите (Tier 3)
+# Requirements matrix and facts registry (Tier 3)
 # ---------------------------------------------------------------------------
 
 from src import facts_registry as facts_mod
@@ -346,7 +346,7 @@ if st.session_state.tender_text is not None:
 
 
 # ---------------------------------------------------------------------------
-# Работен процес — план → писане → експорт
+# Workflow: plan, write, export
 # ---------------------------------------------------------------------------
 
 col_plan, col_write, col_export = st.columns(3)
@@ -470,7 +470,7 @@ if st.session_state.export_path:
 
 
 # ---------------------------------------------------------------------------
-# План — таблица
+# Plan table
 # ---------------------------------------------------------------------------
 
 if st.session_state.plan:
@@ -491,7 +491,7 @@ if st.session_state.plan:
 
 
 # ---------------------------------------------------------------------------
-# Прогрес и резултати
+# Progress and results
 # ---------------------------------------------------------------------------
 
 with st.expander("📊 Прогрес", expanded=False):
@@ -541,7 +541,7 @@ if st.session_state.reports:
 
 
 # ---------------------------------------------------------------------------
-# Чат
+# Chat
 # ---------------------------------------------------------------------------
 
 for msg in st.session_state.messages:
@@ -555,7 +555,7 @@ if prompt := st.chat_input("Питай или дай инструкция..."):
 
     with st.chat_message("assistant"):
         if st.session_state.plan and st.session_state.reports is None:
-            # feedback по плана → прегенериране
+            # Plan feedback triggers regeneration.
             with st.spinner("Прегенериране на плана с твоята обратна връзка..."):
                 try:
                     plan = chat_handler.generate_plan(

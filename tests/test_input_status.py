@@ -1,4 +1,4 @@
-"""Тестове за статуса на входа — липсите стават видими предупреждения."""
+"""Tests for visible input-completeness warnings."""
 
 from src import chat_handler, config, document_indexer, intake
 
@@ -25,7 +25,7 @@ def test_all_gaps_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     _counts(monkeypatch, tender=50, schedule=0, regulations=0, offers=0)
     joined = " | ".join(chat_handler.input_status())
-    assert "структурата на ТП" in joined       # липсващи структурни документи
+    assert "структурата на ТП" in joined  # Missing structural documents.
     assert "входно интервю" in joined
     assert "график" in joined
     assert "knowledge" in joined
@@ -38,7 +38,7 @@ def test_full_input_no_warnings(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     _counts(monkeypatch, tender=50, schedule=50, regulations=50, offers=50)
-    # интервю с всички структурни класове + разяснения
+    # Intake includes every structural class and clarifications.
     intake.save_result(intake.IntakeResult(classifications=[
         {"file": "а.docx", "class": "dokumentacia_ukazania"},
         {"file": "б.docx", "class": "obrazec_tp"},

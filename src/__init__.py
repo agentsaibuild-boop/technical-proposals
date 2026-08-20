@@ -1,3 +1,3 @@
-"""Technical Proposals Agent — генератор на технически предложения за ЦАИС."""
+"""Technical proposal generator for public procurement workflows."""
 
 __version__ = "0.2.0"

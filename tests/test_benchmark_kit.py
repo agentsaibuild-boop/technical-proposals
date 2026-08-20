@@ -1,4 +1,4 @@
-"""Тестове за бенчмарк кита — манифест и scoring sheet."""
+"""Tests for the benchmark manifest and scoring workbook."""
 
 import importlib.util
 import sys
@@ -30,7 +30,7 @@ def test_manifest_contains_required_fields():
 
 def test_scoring_sheet_builds_with_claims_sheet(tmp_path, monkeypatch):
     make_sheet = _load("make_scoring_sheet")
-    monkeypatch.setattr(make_sheet, "Path", Path)  # no-op, за яснота
+    monkeypatch.setattr(make_sheet, "Path", Path)  # Explicit no-op.
     out = make_sheet.build(prefill=False)
     try:
         from openpyxl import load_workbook

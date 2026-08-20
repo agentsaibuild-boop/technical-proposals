@@ -1,4 +1,4 @@
-"""Тестове за JSON extraction/repair от отговори на модела."""
+"""Tests for JSON extraction and repair of model responses."""
 
 import pytest
 
@@ -16,7 +16,7 @@ def test_code_fence():
 
 
 def test_bulgarian_quotes_inside_string():
-    # моделът пише „дума" — ASCII затваряща кавичка чупи JSON-а
+    # An ASCII closing quote after Bulgarian quotes breaks the JSON.
     raw = '[{"title": "Фаза „Технически проект" съгласно ЗУТ", "n": 1}]'
     items, method = extract_json_array_ex(raw)
     assert method == "escaped"
@@ -36,11 +36,11 @@ def test_trailing_comma():
 
 
 def test_truncated_array_is_flagged():
-    # отрязан по max_tokens отговор — парсва се, но методът е "truncated"
+    # A max-token-truncated response parses, but reports "truncated".
     raw = '[{"a": 1}, {"a": 2}, {"a": 3'
     items, method = extract_json_array_ex(raw)
     assert method == "truncated"
-    assert len(items) == 2  # само завършените обекти
+    assert len(items) == 2  # Only complete objects survive.
 
 
 def test_no_array_raises():

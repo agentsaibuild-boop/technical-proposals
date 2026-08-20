@@ -1,14 +1,4 @@
-"""Export DOCX — сглобява всички раздели в един финален документ.
-
-Два режима:
-- "draft"  → РАБОТНА ЧЕРНОВА: воден знак на всяка страница, цитатите остават,
-             приложение с неразрешените проблеми. Винаги позволен.
-- "clean"  → ЧИСТА ВЕРСИЯ: работните цитати [източник: ...] са премахнати.
-             Блокиран, докато има неверифицирани раздели (освен при изрично
-             одобрение от потребителя — предава се от UI).
-Плейсхолдерът [ИЗИСКВА ПРОВЕРКА] остава и в двата режима — той е видимата
-задача за човека и не се маскира.
-"""
+"""Assemble proposal sections into draft or clean DOCX output."""
 
 from __future__ import annotations
 
@@ -25,11 +15,11 @@ DRAFT_WATERMARK = "РАБОТНА ЧЕРНОВА — НЕ Е ЗА ПОДАВАН
 
 
 class UnverifiedExportError(RuntimeError):
-    """Чист експорт е поискан при неверифицирани раздели без изрично одобрение."""
+    """Raised when clean export is requested without required approval."""
 
 
 def strip_citations(text: str) -> str:
-    """Премахва работните цитати [източник: ...] и подрежда празните места."""
+    """Remove working citation tags and normalize surrounding whitespace."""
     text = CITATION_RE.sub("", text)
     text = re.sub(r"[ \t]+([.,;:!?])", r"\1", text)  # " ." → "."
     text = re.sub(r"[ \t]{2,}", " ", text)
@@ -38,7 +28,7 @@ def strip_citations(text: str) -> str:
 
 
 def _setup_styles(document) -> None:
-    """Официален стил с кирилица — Times New Roman, 12pt, justify."""
+    """Configure the formal Times New Roman document style."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt
 
@@ -55,7 +45,7 @@ def _setup_styles(document) -> None:
 
 
 def _add_watermark_header(document) -> None:
-    """Воден знак в колонтитула на всяка страница (draft режим)."""
+    """Add a draft watermark to every page header."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
 
@@ -97,7 +87,7 @@ def _add_title_page(document, title: str, metadata: dict | None, draft: bool) ->
 
 
 def _add_markdown_ish(document, text: str) -> None:
-    """Рендерира леко-markdown текст от писаря: ##/### заглавия, - списъци."""
+    """Render the writer's limited Markdown headings and lists."""
     for raw_line in text.split("\n"):
         line = raw_line.rstrip()
         if not line.strip():
@@ -116,7 +106,7 @@ def _add_markdown_ish(document, text: str) -> None:
 
 
 def _add_issues_annex(document, reports) -> None:
-    """Приложение в draft режима: какво не е верифицирано и защо."""
+    """Append unresolved verification issues to draft output."""
     problem_reports = [r for r in reports if not r.verified]
     if not problem_reports:
         return
@@ -148,14 +138,7 @@ def export_proposal(
     mode: str = "draft",
     reports=None,
 ) -> Path:
-    """Експортира разделите в DOCX.
-
-    Args:
-        mode: "draft" (воден знак + цитати + приложение с проблеми) или
-              "clean" (цитатите премахнати; извиква се само след проверка
-              на верификацията — виж chat_handler.export)
-        reports: SectionReport списък (за приложението с проблеми в draft)
-    """
+    """Export proposal sections to a draft or clean DOCX file."""
     import docx
 
     draft = mode != "clean"

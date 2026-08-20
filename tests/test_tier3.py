@@ -1,5 +1,4 @@
-"""Тестове за Tier 3 — матрица на изискванията, регистър на фактите,
-приложимост на минали оферти. Без API заявки."""
+"""Offline tests for requirements, facts, and prior-offer applicability."""
 
 import pytest
 
@@ -35,20 +34,20 @@ def _plan():
     ]
 
 
-# --- извличане --------------------------------------------------------------
+# --- Extraction --------------------------------------------------------------
 
 
 def test_parse_extracted_skips_empty_and_normalizes_type():
     reqs = requirements_matrix.parse_extracted(EXTRACT_RESPONSE, "ТС.docx", 0)
-    assert len(reqs) == 4  # празният text отпада
+    assert len(reqs) == 4  # Empty text is omitted.
     assert reqs[0].rtype == "mandatory"
     assert reqs[1].rtype == "scored" and reqs[1].weight == 12
-    assert reqs[3].rtype == "informational"  # непознат тип → informational
+    assert reqs[3].rtype == "informational"  # Unknown types become informational.
     assert reqs[0].req_id == "R-001"
     assert all(r.source_document == "ТС.docx" for r in reqs)
 
 
-# --- свързване и покритие ---------------------------------------------------
+# --- Mapping and coverage ---------------------------------------------------
 
 
 def test_mapping_and_coverage(tmp_path, monkeypatch):
@@ -61,14 +60,14 @@ def test_mapping_and_coverage(tmp_path, monkeypatch):
         r.sections = [i for i in mapping.get(r.req_id, []) if i in valid]
 
     assert reqs[0].sections == [3, 5]
-    assert reqs[1].sections == []          # непокрито оценявано
-    assert reqs[2].sections == [1]         # 99 не е валиден раздел
+    assert reqs[1].sections == []  # Uncovered scored requirement.
+    assert reqs[2].sections == [1]  # Section 99 is invalid.
 
     report = requirements_matrix.coverage_report(reqs)
     assert report.total == 4
     assert report.covered == 2
     assert len(report.missing_scored) == 1
-    assert report.blocks_clean_export  # непокрито scored → блокира
+    assert report.blocks_clean_export  # An uncovered scored item blocks export.
 
 
 def test_full_coverage_unblocks():
@@ -87,17 +86,17 @@ def test_clean_export_blocked_by_uncovered_mandatory(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     reqs = requirements_matrix.parse_extracted(EXTRACT_RESPONSE, "ТС.docx", 0)
-    requirements_matrix.save(reqs)  # непокрити mandatory+scored
+    requirements_matrix.save(reqs)  # Mandatory and scored items are uncovered.
 
     with pytest.raises(UnverifiedExportError, match="БЕЗ назначен раздел"):
         chat_handler.export([_report(verified=True)], mode="clean")
-    # изричното одобрение отключва
+    # Explicit approval unlocks the action.
     path = chat_handler.export([_report(verified=True)], mode="clean",
                                approved_despite_issues=True)
     assert path.exists()
 
 
-# --- регистър на фактите ----------------------------------------------------
+# --- Facts registry ---------------------------------------------------------
 
 FACTS_RESPONSE = """[
  {"category": "срок", "name": "Срок за изпълнение", "value": "180 дни",
@@ -112,16 +111,16 @@ FACTS_RESPONSE = """[
 def test_parse_proposed_facts(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     facts = facts_registry.parse_proposed(FACTS_RESPONSE)
-    assert len(facts) == 3  # празното име отпада
-    assert facts[2].category == "друго"  # непозната категория
-    assert all(not f.approved for f in facts)  # чакат одобрение
+    assert len(facts) == 3  # An empty name is omitted.
+    assert facts[2].category == "друго"  # Unknown category uses the fallback.
+    assert all(not f.approved for f in facts)  # All facts await approval.
 
 
 def test_approved_facts_chunk(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
     facts = facts_registry.parse_proposed(FACTS_RESPONSE)
     facts_registry.save(facts)
-    assert facts_registry.approved_facts_chunk() is None  # нищо одобрено
+    assert facts_registry.approved_facts_chunk() is None  # Nothing is approved.
 
     facts[0].approved = True
     facts_registry.save(facts)
@@ -129,15 +128,15 @@ def test_approved_facts_chunk(tmp_path, monkeypatch):
     assert chunk is not None
     assert chunk.source == facts_registry.REGISTRY_SOURCE_NAME
     assert "180 дни" in chunk.text
-    assert "1240 м" not in chunk.text  # неодобреният не влиза
+    assert "1240 м" not in chunk.text  # Unapproved facts are excluded.
 
-    # цитат към регистъра е валиден (източник без страници)
+    # A citation to a source without pages is valid without a page number.
     from src.citation_checker import validate_citations
     text = f"Срокът е 180 дни [източник: {facts_registry.REGISTRY_SOURCE_NAME}]."
     assert validate_citations(text, {"facts": [chunk]}) == []
 
 
-# --- приложимост на минали оферти -------------------------------------------
+# --- Prior-offer applicability ----------------------------------------------
 
 
 def test_applicability_warning_for_number_from_old_offer():
@@ -153,11 +152,11 @@ def test_applicability_warning_for_number_from_old_offer():
     assert len(warnings) == 1
     assert "приложимост" in warnings[0]
 
-    # число от ТЕКУЩАТА поръчка не се маркира
+    # A number from the current tender is not flagged.
     text2 = "Срокът е 180 дни [източник: ТС.docx]."
     assert applicability_warnings(text2, retrieved) == []
 
-    # цитат към оферта БЕЗ число наблизо не се маркира
+    # A prior-offer citation with no nearby number is not flagged.
     text3 = ("Ще се прилагат добри строителни практики "
              "[източник: Стара оферта.pdf, стр. 10].")
     assert applicability_warnings(text3, retrieved) == []

@@ -1,8 +1,4 @@
-"""Тестове за детерминираната валидация на цитати — anti-халюцинация ядрото.
-
-Възпроизвежда атаките от външното ревю: измислен източник, измислена
-страница, счупен reviewer. Всички трябва да са fail-closed.
-"""
+"""Tests for deterministic, fail-closed citation validation."""
 
 from src import config
 from src.citation_checker import (
@@ -32,7 +28,7 @@ def _retrieved():
             RetrievedChunk(
                 text="Срок за изпълнение 180 дни.",
                 source="Тръжна_документация.docx",
-                page=None,  # DOCX — без страници
+                page=None,  # DOCX has no stable page metadata.
                 score=0.9,
             ),
         ],
@@ -45,7 +41,7 @@ def test_valid_citation_passes():
 
 
 def test_invented_source_is_rejected():
-    # Сценарият от ревюто: „Производителността е 150 m²/ден [източник: invented.pdf, стр. 999]“
+    # Review scenario: an invented source and page must be rejected.
     text = "Производителността е 150 м²/ден [източник: invented.pdf, стр. 999]."
     issues = validate_citations(text, _retrieved())
     assert len(issues) == 1
@@ -89,7 +85,7 @@ def test_no_retrieved_sources_rejects_all_citations():
     assert replaced == 1
 
 
-# --- имена на файлове със запетаи (реални имена от ЦАИС) --------------------
+# --- Filenames containing commas -------------------------------------------
 
 _LONG = ("Приложение_Предложение за проектиране и строителство, вкл. Социални "
          "и екологични аспекти_24cbde2e.pdf")
@@ -124,8 +120,7 @@ def test_comma_in_filename_fake_source_rejected():
 
 
 def test_comma_in_filename_citation_without_page_now_flagged():
-    # Tier 1: източник СЪС страници, цитиран без страница → проблем
-    # (преди се приемаше — ревюто посочи, че това прави цитата непроследим)
+    # Tier 1: a paged source cited without a page is invalid and untraceable.
     text = f"Общ ангажимент [източник: {_LONG}]."
     issues = validate_citations(text, _retrieved_comma())
     assert len(issues) == 1

@@ -1,27 +1,14 @@
-"""Регистър на каноничните факти — един източник на истина за проекта.
-
-Фактите (срокове, персонал, машини, количества, производителности, стандарти,
-гаранции), които всички раздели трябва да ползват ЕДНАКВО. Адресира проблема
-„раздел 3 казва 120 дни, раздел 18 — 150 дни“.
-
-Работен цикъл:
-1. propose() — AI предлага факти от текущата поръчка + график + КСС (API call)
-2. Потребителят преглежда/редактира/одобрява в UI
-3. Одобрените факти влизат във всеки раздел като синтетичен източник
-   „Регистър на фактите“ — цитируем и валидируем като всеки друг
-
-Пази се в processed/_facts.json.
-"""
+"""Maintain approved canonical facts as a single source of project truth."""
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import anthropic_client, config
 from .rag_retriever import RetrievedChunk
+from .storage import delete_if_exists, read_json, write_json
 
 log = logging.getLogger(__name__)
 
@@ -63,29 +50,19 @@ def _path() -> Path:
 
 
 def save(facts: list[Fact]) -> None:
-    _path().write_text(
-        json.dumps([asdict(f) for f in facts], ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
+    write_json(_path(), [asdict(f) for f in facts])
 
 
 def load() -> list[Fact]:
-    path = _path()
-    if not path.exists():
-        return []
-    try:
-        return [Fact(**d) for d in json.loads(path.read_text(encoding="utf-8"))]
-    except Exception:
-        return []
+    return [Fact(**item) for item in read_json(_path(), [])]
 
 
 def clear() -> None:
-    if _path().exists():
-        _path().unlink()
+    delete_if_exists(_path())
 
 
 def parse_proposed(raw: str) -> list[Fact]:
-    """Парсва предложените факти (отделено за тестове без API)."""
+    """Parse proposed facts as a deterministic offline boundary."""
     items = anthropic_client.extract_json_array(raw)
     facts: list[Fact] = []
     for item in items:
@@ -110,7 +87,7 @@ def parse_proposed(raw: str) -> list[Fact]:
 
 def propose(documents: list[tuple[str, str]],
             max_chars_per_doc: int = 40_000) -> list[Fact]:
-    """AI предлага факти от документите (1 API call). Изисква човешко одобрение."""
+    """Propose facts from documents for subsequent human approval."""
     parts = [
         f"=== {name} ===\n{text[:max_chars_per_doc]}\n"
         for name, text in documents
@@ -129,12 +106,7 @@ def propose(documents: list[tuple[str, str]],
 
 
 def approved_facts_chunk() -> RetrievedChunk | None:
-    """Одобрените факти като синтетичен източник за писане.
-
-    Влиза в retrieved-контекста на всеки раздел → писарят може да цитира
-    [източник: Регистър на фактите], а валидацията го приема като валиден
-    източник без страници.
-    """
+    """Return approved facts as a synthetic retrieval source."""
     approved = [f for f in load() if f.approved]
     if not approved:
         return None

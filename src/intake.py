@@ -1,28 +1,17 @@
-"""Входно интервю — класификация на документите по съдържание + въпроси.
-
-Преди генериране на план системата:
-1. Класифицира качените тръжни документи по СЪДЪРЖАНИЕ (не по име на файл)
-2. Съобщава кои класове документи липсват
-3. Задава до 10 целеви въпроса (базирани на канонния списък от
-   професионалното ревю), пропускайки тези, на които документите вече
-   отговарят
-4. Отговорите на потребителя влизат в контекста на планирането
-
-Един API call на анализ (~$0.20–0.50). Резултатът се пази на диск.
-"""
+"""Classify tender documents and collect missing planning context."""
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import anthropic_client, config
+from .storage import delete_if_exists, read_json, write_json
 
 log = logging.getLogger(__name__)
 
-# Класове документи (вкл. добавените от професионалното ревю)
+# Document classes, including those added in professional review.
 INTAKE_CLASSES: dict[str, str] = {
     "tehnicheska_specifikacia": "Техническа спецификация",
     "dokumentacia_ukazania": "Документация / Указания към участниците",
@@ -35,10 +24,10 @@ INTAKE_CLASSES: dict[str, str] = {
     "drugo": "Друго",
 }
 
-# Класове, които определят структурата на ТП (липсата им се докладва)
+# Classes that determine the proposal structure; missing classes are reported.
 STRUCTURE_CLASSES = ("dokumentacia_ukazania", "obrazec_tp", "metodika")
 
-# Канонните 10 въпроса от професионалното ревю
+# The canonical ten questions from professional review.
 CANONICAL_QUESTIONS: list[str] = [
     "Кои от качените документи са последните авторитетни версии, вкл. "
     "разяснения и изменения от възложителя?",
@@ -92,7 +81,7 @@ class IntakeResult:
     skipped: list[dict] = field(default_factory=list)
 
     def missing_structure_classes(self) -> list[str]:
-        """Липсващи класове, определящи структурата на ТП (човешки етикети)."""
+        """Return human-readable labels for missing structural classes."""
         present = {c.get("class") for c in self.classifications}
         return [
             INTAKE_CLASSES[cls]
@@ -112,7 +101,7 @@ def _answers_path() -> Path:
 
 
 def parse_analysis(raw: str) -> IntakeResult:
-    """Парсва отговора на модела (отделено за тестове без API)."""
+    """Parse the model response as a deterministic offline boundary."""
     data = anthropic_client.extract_json_object(raw)
     return IntakeResult(
         classifications=[
@@ -124,11 +113,7 @@ def parse_analysis(raw: str) -> IntakeResult:
 
 
 def analyze(documents: list[tuple[str, str]]) -> IntakeResult:
-    """Класифицира документите и генерира въпросите (1 API call).
-
-    Args:
-        documents: [(име на файл, текст), ...] — текстът се реже до откъс
-    """
+    """Classify document excerpts and generate intake questions."""
     parts = []
     for name, text in documents:
         excerpt = text[:EXCERPT_CHARS]
@@ -151,49 +136,32 @@ def analyze(documents: list[tuple[str, str]]) -> IntakeResult:
 
 
 def save_result(result: IntakeResult) -> None:
-    _result_path().write_text(
-        json.dumps(vars(result), ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    write_json(_result_path(), vars(result))
 
 
 def load_result() -> IntakeResult | None:
-    path = _result_path()
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return IntakeResult(**data)
-    except Exception:
-        return None
+    data = read_json(_result_path(), None)
+    return IntakeResult(**data) if data is not None else None
 
 
 def save_answers(answers: dict[str, str]) -> None:
-    """Записва {въпрос: отговор} (само непразните отговори)."""
+    """Persist non-empty question and answer pairs."""
     clean = {q: a.strip() for q, a in answers.items() if a and a.strip()}
-    _answers_path().write_text(
-        json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    write_json(_answers_path(), clean)
 
 
 def load_answers() -> dict[str, str]:
-    path = _answers_path()
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    return read_json(_answers_path(), {})
 
 
 def clear() -> None:
-    """Нова поръчка → старото интервю не важи."""
+    """Clear intake state invalidated by a new tender."""
     for path in (_result_path(), _answers_path()):
-        if path.exists():
-            path.unlink()
+        delete_if_exists(path)
 
 
 def build_planner_context() -> str:
-    """Сглобява интервюто като контекст за планера ('' ако няма интервю)."""
+    """Build planner context from saved intake state."""
     result = load_result()
     answers = load_answers()
     if result is None and not answers:

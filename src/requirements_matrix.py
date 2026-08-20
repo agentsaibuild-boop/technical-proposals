@@ -1,26 +1,13 @@
-"""Матрица на изискванията (compliance matrix) — централният обект на Tier 3.
-
-Работен цикъл:
-1. extract_all() — извлича атомарни изисквания от всеки тръжен документ
-   поотделно (решава и проблема „планерът вижда само началото“), с източник,
-   локация, тип (mandatory/scored/informational) и тежест.
-2. map_to_plan() — свързва всяко изискване с раздел(и) от одобрения план.
-3. coverage_report() — машинно проверим отговор на въпроса „покрихме ли
-   всичко, което комисията ще оценява?“.
-4. Чистият експорт се блокира при непокрито mandatory/scored изискване
-   (виж chat_handler.export).
-
-Всичко се пази в processed/_requirements.json и оцелява рестарт.
-"""
+"""Extract, map, persist, and report tender compliance requirements."""
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import anthropic_client, config
+from .storage import delete_if_exists, read_json, write_json
 
 log = logging.getLogger(__name__)
 
@@ -52,11 +39,11 @@ MAP_SYSTEM_PROMPT = """Ти си експерт по строителни тръ
    [{"req_id": "...", "sections": [<индекси>]}]
 """
 
-# документи над този размер се извличат на части
+# Documents larger than this are extracted in chunks.
 EXTRACT_CHUNK_CHARS = 30_000
-# застъпване между частите — изискване на границата се вижда цяло поне веднъж
+# Overlap ensures a requirement at a boundary appears whole at least once.
 EXTRACT_OVERLAP_CHARS = 3_000
-# максимум изисквания в една mapping заявка (голяма поръчка → партиди)
+# Maximum requirements in one mapping request; larger tenders use batches.
 MAP_BATCH_SIZE = 80
 
 
@@ -72,13 +59,7 @@ class Requirement:
 
     @property
     def covered(self) -> bool:
-        """Има назначен раздел в плана.
-
-        ВАЖНО (одит след ревюто): „покрито“ тук означава „планирано за
-        покриване“ — НЕ че написаният текст доказуемо отговаря на
-        изискването. Проверката „отговорено ли е в текста“ е следващият етап
-        (виж ROADMAP, requirement states drafted/reviewed/approved).
-        """
+        """Return whether the plan assigns at least one section."""
         return bool(self.sections)
 
 
@@ -88,34 +69,24 @@ def _path() -> Path:
 
 
 def save(requirements: list[Requirement]) -> None:
-    _path().write_text(
-        json.dumps([asdict(r) for r in requirements], ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
+    write_json(_path(), [asdict(requirement) for requirement in requirements])
 
 
 def load() -> list[Requirement]:
-    path = _path()
-    if not path.exists():
-        return []
-    try:
-        return [Requirement(**d) for d in json.loads(path.read_text(encoding="utf-8"))]
-    except Exception:
-        return []
+    return [Requirement(**item) for item in read_json(_path(), [])]
 
 
 def clear() -> None:
-    if _path().exists():
-        _path().unlink()
+    delete_if_exists(_path())
 
 
 # ---------------------------------------------------------------------------
-# Извличане
+# Extraction
 # ---------------------------------------------------------------------------
 
 
 def parse_extracted(raw: str, doc_name: str, start_index: int) -> list[Requirement]:
-    """Парсва отговор на извличането (отделено за тестове без API)."""
+    """Parse extracted requirements as a deterministic offline boundary."""
     items = anthropic_client.extract_json_array(raw)
     requirements: list[Requirement] = []
     for i, item in enumerate(items):
@@ -144,7 +115,7 @@ def _normalize_req_text(text: str) -> str:
 
 
 def dedupe(requirements: list[Requirement]) -> list[Requirement]:
-    """Премахва дубликати (от застъпените части) по нормализиран текст."""
+    """Remove overlap duplicates using normalized requirement text."""
     seen: set[str] = set()
     unique: list[Requirement] = []
     for req in requirements:
@@ -156,14 +127,13 @@ def dedupe(requirements: list[Requirement]) -> list[Requirement]:
     return unique
 
 
-# под този размер отрязан отговор вече е грешка, не повод за делене
+# A truncated response below this size is an error, not a reason to split again.
 MIN_CHUNK_CHARS = 4_000
 
 
 def _extract_piece(doc_name: str, piece: str, offset: int,
                    start_index: int) -> list[Requirement]:
-    """Извлича от една част; при отрязан отговор се дели наполовина и опитва
-    отново (рекурсивно). Fail-closed чак когато и минимална част прелива."""
+    """Extract one piece, recursively splitting truncated responses."""
     raw = anthropic_client.complete(
         system=EXTRACT_SYSTEM_PROMPT,
         messages=[{
@@ -195,12 +165,7 @@ def _extract_piece(doc_name: str, piece: str, offset: int,
 
 def extract_from_document(doc_name: str, doc_text: str,
                           start_index: int) -> list[Requirement]:
-    """Извлича изискванията от един документ (застъпени части при голям обем).
-
-    Плътни части, чийто списък с изисквания прелива max_tokens, се делят
-    автоматично наполовина и се извличат на две (рекурсивно) — не се приема
-    непълен списък и не се изисква ръчна намеса.
-    """
+    """Extract requirements from overlapping windows of one document."""
     requirements: list[Requirement] = []
     step = EXTRACT_CHUNK_CHARS - EXTRACT_OVERLAP_CHARS
     for offset in range(0, len(doc_text), step):
@@ -214,11 +179,7 @@ def extract_from_document(doc_name: str, doc_text: str,
 
 
 def extract_all(documents: list[tuple[str, str]]) -> list[Requirement]:
-    """Извлича изискванията документ по документ и ги пази на диск.
-
-    Args:
-        documents: [(име, пълен текст), ...]
-    """
+    """Extract requirements document by document and persist them."""
     requirements: list[Requirement] = []
     for name, text in documents:
         found = extract_from_document(name, text, start_index=len(requirements))
@@ -229,12 +190,12 @@ def extract_all(documents: list[tuple[str, str]]) -> list[Requirement]:
 
 
 # ---------------------------------------------------------------------------
-# Свързване с плана
+# Plan mapping
 # ---------------------------------------------------------------------------
 
 
 def parse_mapping(raw: str) -> dict[str, list[int]]:
-    """Парсва отговора на свързването (отделено за тестове)."""
+    """Parse requirement-to-section mappings."""
     items = anthropic_client.extract_json_array(raw)
     return {
         str(item["req_id"]): [int(s) for s in item.get("sections", [])]
@@ -246,11 +207,7 @@ def parse_mapping(raw: str) -> dict[str, list[int]]:
 def check_mapping_complete(
     requested_ids: list[str], mapping: dict[str, list[int]]
 ) -> None:
-    """Fail-closed: моделът трябва да върне ВСЯКО поискано req_id.
-
-    Липсващо ID не се тълкува като „непокрито“ — то е неотговорено и
-    свързването се отхвърля, за да не се смесят двете състояния.
-    """
+    """Require the mapping response to contain every requested ID."""
     missing = [rid for rid in requested_ids if rid not in mapping]
     if missing:
         raise ValueError(
@@ -261,7 +218,7 @@ def check_mapping_complete(
 
 
 def map_to_plan(requirements: list[Requirement], plan) -> list[Requirement]:
-    """Свързва изискванията с разделите от плана (на партиди, fail-closed)."""
+    """Map requirements to plan sections in fail-closed batches."""
     plan_lines = "\n".join(f"{s.index}. {s.title} — {s.brief}" for s in plan)
     valid_indices = {s.index for s in plan}
 
@@ -297,7 +254,7 @@ def map_to_plan(requirements: list[Requirement], plan) -> list[Requirement]:
 
 
 # ---------------------------------------------------------------------------
-# Покритие
+# Coverage
 # ---------------------------------------------------------------------------
 
 
@@ -311,7 +268,7 @@ class CoverageReport:
 
     @property
     def blocks_clean_export(self) -> bool:
-        """Чист експорт е позволен само при пълно покритие на mandatory+scored."""
+        """Return whether missing mandatory or scored items block clean export."""
         return bool(self.missing_mandatory or self.missing_scored)
 
 
@@ -327,5 +284,5 @@ def coverage_report(requirements: list[Requirement]) -> CoverageReport:
 
 
 def requirements_for_section(section_index: int) -> list[Requirement]:
-    """Изискванията, свързани с даден раздел (за писане)."""
+    """Return saved requirements assigned to one section."""
     return [r for r in load() if section_index in r.sections]

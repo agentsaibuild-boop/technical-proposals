@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Генерира scoring_sheet.xlsx за бенчмарк на една поръчка.
+"""Generate a scoring workbook for one benchmark tender.
 
-Употреба (от корена на проекта):
-    .venv\\Scripts\\python benchmark\\make_scoring_sheet.py           # празен
-    .venv\\Scripts\\python benchmark\\make_scoring_sheet.py --prefill # + изискванията
+Usage from the project root:
+    .venv\\Scripts\\python benchmark\\make_scoring_sheet.py
+    .venv\\Scripts\\python benchmark\\make_scoring_sheet.py --prefill
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def _set_widths(ws, widths: list[int]) -> None:
 def build(prefill: bool) -> Path:
     wb = Workbook()
 
-    # --- Инструкции --------------------------------------------------------
+    # --- Instructions -------------------------------------------------------
     ws = wb.active
     ws.title = "Инструкции"
     lines = [
@@ -66,7 +66,7 @@ def build(prefill: bool) -> Path:
         ws.cell(row=i, column=1, value=line)
     ws.column_dimensions["A"].width = 80
 
-    # --- Поръчка -----------------------------------------------------------
+    # --- Tender -------------------------------------------------------------
     ws = wb.create_sheet("Поръчка")
     fields = [
         "Име на поръчката", "Възложител", "Категория строителство",
@@ -85,7 +85,7 @@ def build(prefill: bool) -> Path:
     ws.cell(row=9, column=2, value=date.today().isoformat())
     _set_widths(ws, [45, 40])
 
-    # --- Изисквания --------------------------------------------------------
+    # --- Requirements -------------------------------------------------------
     ws = wb.create_sheet("Изисквания")
     headers = [
         "ID", "Тип (mandatory/scored/informational)", "Тежест",
@@ -123,7 +123,7 @@ def build(prefill: bool) -> Path:
         except Exception as exc:  # noqa: BLE001
             print(f"(prefill пропуснат: {exc})")
 
-    # --- Раздели -----------------------------------------------------------
+    # --- Sections -----------------------------------------------------------
     ws = wb.create_sheet("Раздели")
     headers = [
         "№", "Раздел", "Технологично верен (да/не)",
@@ -140,7 +140,7 @@ def build(prefill: bool) -> Path:
     ws.add_data_validation(dv_sev)
     dv_sev.add("E2:E100")
 
-    # --- Твърдения (claim-level проверка) ----------------------------------
+    # --- Claims (claim-level review) ----------------------------------------
     ws = wb.create_sheet("Твърдения")
     headers = [
         "ID", "Раздел", "Генерирано твърдение",
@@ -164,7 +164,7 @@ def build(prefill: bool) -> Path:
             value="Проверяват се ВСИЧКИ високорискови твърдения + извадка от "
                   "≥30 обикновени (виж PROTOCOL §4).")
 
-    # --- Факти -------------------------------------------------------------
+    # --- Facts --------------------------------------------------------------
     ws = wb.create_sheet("Факти")
     headers = ["Факт", "Одобрена стойност", "Вярна (да/не)",
                "Противоречи на документ (кой)", "Бележки"]
@@ -173,7 +173,7 @@ def build(prefill: bool) -> Path:
     _style_header(ws, len(headers))
     _set_widths(ws, [35, 25, 12, 30, 40])
 
-    # --- Метрики -----------------------------------------------------------
+    # --- Metrics ------------------------------------------------------------
     ws = wb.create_sheet("Метрики")
     ws.cell(row=1, column=1, value="Метрика").fill = HEADER_FILL
     ws.cell(row=1, column=1).font = HEADER_FONT

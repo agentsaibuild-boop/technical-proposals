@@ -1,4 +1,4 @@
-"""Reviewer-ът трябва да е fail-closed: счупен отговор ≠ „няма проблеми“."""
+"""The reviewer must fail closed when its response is malformed."""
 
 from unittest.mock import patch
 
@@ -21,7 +21,7 @@ def _written():
 
 
 def test_unparseable_reviewer_response_fails_closed():
-    # Сценарият от ревюто: счупен reviewer JSON НЕ бива да минава като „чисто“
+    # A malformed reviewer response must never be considered clean.
     with patch(
         "src.citation_checker.anthropic_client.complete",
         return_value="Извинявам се, не мога да форматирам JSON днес.",

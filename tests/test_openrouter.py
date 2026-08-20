@@ -1,4 +1,4 @@
-"""Тест за OpenRouter маршрутизацията (без реални заявки)."""
+"""Offline tests for OpenRouter routing."""
 
 from unittest.mock import MagicMock, patch
 

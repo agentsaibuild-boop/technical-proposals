@@ -1,37 +1,33 @@
-"""Anthropic API wrapper — клиент с бюджетен лимит, usage tracking и JSON помощници.
-
-SDK-то само прави retry на 429/5xx (max_retries=2 по подразбиране).
-"""
+"""Model API wrapper with budget enforcement, usage tracking, and JSON repair."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
-
-from anthropic import Anthropic
+from typing import Any
 
 from . import config
 
 log = logging.getLogger(__name__)
 
-_client: Anthropic | None = None
+_client: Any | None = None
 
-# Натрупан usage за процеса (сесията)
+# Accumulated usage for the process session.
 usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
 
-# Usage по роли — за breakdown на разходите (планер/писар/одитор/...)
+# Per-role usage for cost breakdowns.
 usage_by_role: dict[str, dict] = {}
 
-# Метаданни от последния отговор (stop_reason, request id)
+# Metadata from the most recent response (stop reason and request ID).
 last_meta: dict = {"stop_reason": None, "request_id": None, "truncated": False}
 
 
 class BudgetExceededError(RuntimeError):
-    """Достигнат е MAX_BUDGET_USD — по-нататъшни API заявки са спрени."""
+    """Raised before a request would exceed the configured budget."""
 
 
-# Цени USD/MTok (input, output) по семейство модели
+# Input/output USD-per-MTok pricing by model family.
 MODEL_PRICES = {
     "haiku": (1.0, 5.0),
     "sonnet": (3.0, 15.0),
@@ -48,7 +44,7 @@ def _prices_for(model: str) -> tuple[float, float]:
 
 
 def resolve_model(role: str) -> str:
-    """Моделът за дадена роля (reviewer → Haiku; останалите → основния)."""
+    """Resolve the configured model for a workload role."""
     if config.OPENROUTER_API_KEY:
         if role == "reviewer":
             return config.OPENROUTER_REVIEWER_MODEL
@@ -72,7 +68,7 @@ def _record_usage(role: str, model: str, in_tok: int, out_tok: int) -> None:
 
 
 def estimated_cost() -> float:
-    """Приблизителна цена (USD) — по роли, с цените на съответния модел."""
+    """Estimate accumulated cost in USD using per-role model prices."""
     if usage_by_role:
         total = 0.0
         for entry in usage_by_role.values():
@@ -87,7 +83,7 @@ def estimated_cost() -> float:
 
 
 def cost_breakdown() -> dict[str, float]:
-    """{роля: USD} за показване в UI."""
+    """Return estimated USD cost grouped by workload role."""
     out: dict[str, float] = {}
     for role, entry in usage_by_role.items():
         p_in, p_out = _prices_for(entry.get("model", ""))
@@ -96,28 +92,49 @@ def cost_breakdown() -> dict[str, float]:
     return out
 
 
-def get_client() -> Anthropic:
+def get_client() -> Any:
     global _client
     if _client is None:
         if not config.ANTHROPIC_API_KEY:
             raise RuntimeError("ANTHROPIC_API_KEY не е зададен в .env")
+        from anthropic import Anthropic
+
         _client = Anthropic(api_key=config.ANTHROPIC_API_KEY)
     return _client
 
 
-def worst_case_call_cost(system: str, messages: list[dict], max_tokens: int) -> float:
-    """Консервативна горна оценка на цената на ЕДНА заявка (USD).
-
-    Вход: ~2 символа/токен за кирилица (консервативно); изход: пълният
-    max_tokens. Така лимитът е истински таван — една голяма заявка не може
-    да го надхвърли, защото се резервира предварително.
-    """
+def worst_case_call_cost(
+    system: str,
+    messages: list[dict],
+    max_tokens: int,
+    model: str | None = None,
+) -> float:
+    """Return a conservative upper-bound cost for one request in USD."""
     input_chars = len(system) + sum(len(str(m.get("content", ""))) for m in messages)
     est_input_tokens = input_chars / 2
-    return (
-        est_input_tokens / 1_000_000 * config.PRICE_INPUT_PER_MTOK
-        + max_tokens / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
+    input_price, output_price = (
+        _prices_for(model)
+        if model
+        else (config.PRICE_INPUT_PER_MTOK, config.PRICE_OUTPUT_PER_MTOK)
     )
+    return (
+        est_input_tokens / 1_000_000 * input_price
+        + max_tokens / 1_000_000 * output_price
+    )
+
+
+def _reserve_budget(
+    system: str, messages: list[dict], max_tokens: int, model: str
+) -> None:
+    """Reject a paid request whose worst case would exceed the session cap."""
+    cost = estimated_cost()
+    reserve = worst_case_call_cost(system, messages, max_tokens, model=model)
+    if cost + reserve > config.MAX_BUDGET_USD:
+        raise BudgetExceededError(
+            f"Бюджетен лимит: изразходвани ~${cost:.2f}, следващата заявка може "
+            f"да струва до ~${reserve:.2f}, а лимитът е ${config.MAX_BUDGET_USD:.2f}. "
+            "Увеличи MAX_BUDGET_USD в .env, за да продължиш."
+        )
 
 
 def complete(
@@ -127,17 +144,7 @@ def complete(
     temperature: float = 0.3,
     role: str = "general",
 ) -> str:
-    """Извиква AI и връща текстовия отговор.
-
-    Args:
-        role: определя модела ("reviewer" → Haiku; останалите → основния)
-            и групира разходите за breakdown-а.
-
-    Raises:
-        BudgetExceededError: ако натрупаната цена + консервативната цена на
-            тази заявка би надхвърлила MAX_BUDGET_USD (проверка ПРЕДИ заявката,
-            с резерв — лимитът не може да бъде надхвърлен)
-    """
+    """Run one model request after reserving its worst-case budget."""
     if config.SIMULATION_MODE:
         from . import simulator
 
@@ -152,14 +159,7 @@ def complete(
                                     role)
 
     model = resolve_model(role)
-    cost = estimated_cost()
-    reserve = worst_case_call_cost(system, messages, max_tokens)
-    if cost + reserve > config.MAX_BUDGET_USD:
-        raise BudgetExceededError(
-            f"Бюджетен лимит: изразходвани ~${cost:.2f}, следващата заявка може "
-            f"да струва до ~${reserve:.2f}, а лимитът е ${config.MAX_BUDGET_USD:.2f}. "
-            "Увеличи MAX_BUDGET_USD в .env, за да продължиш."
-        )
+    _reserve_budget(system, messages, max_tokens, model)
 
     response = get_client().messages.create(
         model=model,
@@ -185,7 +185,7 @@ def complete(
 
 
 # ---------------------------------------------------------------------------
-# OpenRouter (OpenAI-съвместим протокол; вкл. безплатни модели)
+# OpenRouter uses an OpenAI-compatible protocol and can access free models.
 # ---------------------------------------------------------------------------
 
 
@@ -193,25 +193,12 @@ def _complete_openrouter(
     system: str, messages: list[dict], max_tokens: int, temperature: float,
     role: str = "general",
 ) -> str:
-    """Изпраща заявката през openrouter.ai вместо Anthropic API.
-
-    За ПЛАТЕНИ модели (без ':free') бюджетният лимит важи както при
-    Anthropic — цената се оценява по конфигурираните тарифи (точни за
-    Claude Sonnet; приблизителни за други модели). Безплатните модели
-    не се ограничават.
-    """
+    """Send a request through OpenRouter with equivalent budget checks."""
     import httpx
 
     model = resolve_model(role)
     if not model.endswith(":free"):
-        cost = estimated_cost()
-        reserve = worst_case_call_cost(system, messages, max_tokens)
-        if cost + reserve > config.MAX_BUDGET_USD:
-            raise BudgetExceededError(
-                f"Бюджетен лимит (OpenRouter): изразходвани ~${cost:.2f}, "
-                f"следващата заявка може да струва до ~${reserve:.2f}, лимитът "
-                f"е ${config.MAX_BUDGET_USD:.2f}. Увеличи MAX_BUDGET_USD в .env."
-            )
+        _reserve_budget(system, messages, max_tokens, model)
 
     payload = {
         "model": model,
@@ -250,7 +237,7 @@ def _complete_openrouter(
 
 
 # ---------------------------------------------------------------------------
-# JSON помощници
+# JSON helpers
 # ---------------------------------------------------------------------------
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
@@ -258,11 +245,10 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 def _escape_inner_quotes(text: str) -> str:
-    """Ескейпва неескейпнати `"` вътре в JSON стрингове.
+    """Escape unescaped double quotes inside JSON strings.
 
-    Моделът често пише български кавички като „дума" — ASCII `"` в средата
-    на стринг. Кавичка се счита за терминатор само ако следващият непразен
-    символ е : } ] — или запетая, следвана от начало на нов ключ/стойност.
+    A quote terminates a string only when followed by a structural delimiter,
+    or by a comma that begins the next key or value.
     """
     out: list[str] = []
     in_str = False
@@ -303,7 +289,7 @@ def _escape_inner_quotes(text: str) -> str:
 
 
 def _truncate_to_complete(text: str) -> str:
-    """При отрязан (max_tokens) масив — реже до последния завършен обект."""
+    """Trim a truncated array to its last complete object."""
     last = text.rfind("}")
     if last == -1:
         return text
@@ -311,11 +297,10 @@ def _truncate_to_complete(text: str) -> str:
 
 
 def extract_json_array_ex(text: str) -> tuple[list, str]:
-    """Извлича JSON масив + метод на извличане.
+    """Extract a JSON array and report the repair method used.
 
-    Методи: "clean" (директно), "escaped" (поправени кавички),
-    "trailing" (+ премахнати висящи запетаи), "truncated" (отрязан масив,
-    зарязан до последния завършен обект — НЕПЪЛЕН резултат).
+    Methods are ``clean``, ``escaped``, ``trailing``, and ``truncated``.
+    A truncated result is explicitly incomplete.
     """
     fenced = _JSON_FENCE_RE.search(text)
     if fenced:
@@ -343,13 +328,13 @@ def extract_json_array_ex(text: str) -> tuple[list, str]:
 
 
 def extract_json_array(text: str) -> list:
-    """Извлича JSON масив от отговор на модела (виж extract_json_array_ex)."""
+    """Extract a JSON array from a model response."""
     result, _ = extract_json_array_ex(text)
     return result
 
 
 def extract_json_object(text: str) -> dict:
-    """Извлича JSON обект от отговор на модела (същите ремонтни слоеве)."""
+    """Extract a JSON object using the same repair layers as arrays."""
     fenced = _JSON_FENCE_RE.search(text)
     if fenced:
         text = fenced.group(1)

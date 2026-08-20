@@ -1,14 +1,4 @@
-"""Citation checker — детерминирана валидация на цитати + AI reviewer.
-
-Два слоя проверка на всеки раздел:
-1. validate_citations() — детерминирана: всеки цитат [източник: X, стр. N]
-   трябва да сочи РЕАЛНО подаден на писаря чанк (файл + страница). Измислен
-   източник или страница = проблем. Не струва API заявка.
-2. review_section() — AI reviewer, който вижда текста И източниците, и маркира
-   твърдения без цитат или неподкрепени от посочения източник.
-   Fail-closed: ако проверката се провали (непарсваем отговор), разделът се
-   маркира като НЕВЕРИФИЦИРАН, а не като чист.
-"""
+"""Validate citations deterministically and with a fail-closed model reviewer."""
 
 from __future__ import annotations
 
@@ -22,9 +12,9 @@ from .rag_retriever import RetrievedChunk
 
 log = logging.getLogger(__name__)
 
-# [източник: файл] или [източник: файл, стр. N] — споделен с proposal_writer;
-# имената на файлове могат да съдържат запетаи (реални имена от ЦАИС)
-from .proposal_writer import CITATION_RE  # noqa: E402  (след другите импорти)
+# Citation syntax shared with proposal_writer. The lazy source match permits
+# real-world filenames containing commas.
+from .proposal_writer import CITATION_RE  # noqa: E402 (intentional import order)
 
 REVIEWER_SYSTEM_PROMPT = """Ти си независим reviewer на технически предложения.
 Получаваш ТЕКСТ и списък ИЗТОЧНИЦИ (точните откъси, подадени на писаря).
@@ -50,7 +40,7 @@ class CitationIssue:
 
 
 # ---------------------------------------------------------------------------
-# Слой 1 — детерминирана валидация (без API)
+# Layer 1: deterministic validation without an API call.
 # ---------------------------------------------------------------------------
 
 
@@ -61,7 +51,7 @@ def _normalize(name: str) -> str:
 def allowed_citations(
     retrieved: dict[str, list[RetrievedChunk]],
 ) -> dict[str, set[int | None]]:
-    """{нормализирано име на файл: {позволени страници}} от подадените чанкове."""
+    """Return allowed page numbers keyed by normalized source name."""
     allowed: dict[str, set[int | None]] = {}
     for chunks in retrieved.values():
         for chunk in chunks:
@@ -73,7 +63,7 @@ def validate_citations(
     text: str,
     retrieved: dict[str, list[RetrievedChunk]],
 ) -> list[CitationIssue]:
-    """Проверява, че всеки цитат сочи реално подаден източник и страница."""
+    """Verify every citation refers to supplied source and page metadata."""
     allowed = allowed_citations(retrieved)
     issues: list[CitationIssue] = []
     for match in CITATION_RE.finditer(text):
@@ -106,7 +96,7 @@ def validate_citations(
                     )
                 )
         elif has_paged_chunks:
-            # източник със страници, цитиран без страница → непроследим цитат
+            # A page-less citation to a paged source is not traceable.
             issues.append(
                 CitationIssue(
                     quote=match.group(0),
@@ -124,11 +114,7 @@ def sanitize_citations(
     text: str,
     retrieved: dict[str, list[RetrievedChunk]],
 ) -> tuple[str, int]:
-    """Заменя невалидните цитати с плейсхолдера (последна защита, fail-closed).
-
-    Returns:
-        (текст, брой заменени цитата)
-    """
+    """Replace invalid citations with the fail-closed placeholder."""
     allowed = allowed_citations(retrieved)
     replaced = 0
 
@@ -143,7 +129,7 @@ def sanitize_citations(
                 if int(page_raw) in pages:
                     return match.group(0)
             elif not has_paged_chunks:
-                # източник без страници (DOCX/XLSX) — цитат без страница е ОК
+                # Page-less DOCX/XLSX citations are valid.
                 return match.group(0)
         replaced += 1
         return config.CITATION_PLACEHOLDER
@@ -152,7 +138,7 @@ def sanitize_citations(
 
 
 # ---------------------------------------------------------------------------
-# Слой 2 — AI reviewer (fresh context + източниците)
+# Layer 2: AI reviewer with fresh context and the retrieved evidence.
 # ---------------------------------------------------------------------------
 
 
@@ -170,11 +156,7 @@ def review_section(
     written: WrittenSection,
     retrieved: dict[str, list[RetrievedChunk]],
 ) -> list[CitationIssue]:
-    """AI проверка на раздел: нецитирани или неподкрепени твърдения.
-
-    Fail-closed: непарсваем отговор → връща проблем "(проверката се провали)",
-    т.е. разделът НЕ се счита за верифициран.
-    """
+    """Review unsupported claims and fail closed on malformed responses."""
     try:
         raw = anthropic_client.complete(
             system=REVIEWER_SYSTEM_PROMPT,
@@ -230,12 +212,7 @@ def applicability_warnings(
     text: str,
     retrieved: dict[str, list[RetrievedChunk]],
 ) -> list[str]:
-    """Предупреждения за конкретни стойности, цитирани към МИНАЛИ оферти.
-
-    По ревюто: стойност от друга оферта (производителност, срок, количество)
-    може да е невалидна за текущия обект. Не блокира — маркира за човешка
-    проверка на приложимостта.
-    """
+    """Warn about numeric claims supported only by prior offers."""
     offer_sources = {
         _normalize(c.source) for c in retrieved.get("offers", [])
     }
@@ -256,10 +233,10 @@ def applicability_warnings(
 
 
 def is_section_clean(issues: list[CitationIssue]) -> bool:
-    """True ако няма нецитирани/неподкрепени твърдения."""
+    """Return whether a section has no citation issues."""
     return len(issues) == 0
 
 
 def format_feedback(issues: list[CitationIssue]) -> str:
-    """Форматира проблемите като feedback за ревизия от писаря."""
+    """Format citation issues as writer revision feedback."""
     return "\n".join(f"- „{i.quote}“ — {i.reason}" for i in issues)

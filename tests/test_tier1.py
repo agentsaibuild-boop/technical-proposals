@@ -1,9 +1,4 @@
-"""Тестове за Tier 1 поправките след професионалното ревю:
-
-1. Цитат без страница към източник СЪС страници не минава валидация
-2. Чист експорт: блокиран при неверифицирани раздели; цитатите се премахват
-3. Бюджет: резерв преди заявката — лимитът не може да бъде надхвърлен
-"""
+"""Tests for paged citations, clean export gates, and budget reservation."""
 
 import pytest
 
@@ -34,7 +29,7 @@ def _retrieved():
     }
 
 
-# --- 1. Цитат без страница към paged източник ------------------------------
+# --- 1. Page-less citation to a paged source -------------------------------
 
 
 def test_pageless_citation_to_paged_source_flagged():
@@ -58,7 +53,7 @@ def test_pageless_citation_to_docx_source_still_ok():
     assert replaced == 0
 
 
-# --- 2. Експортни режими ----------------------------------------------------
+# --- 2. Export modes --------------------------------------------------------
 
 
 def _report(verified: bool, index: int = 1) -> SectionReport:
@@ -79,7 +74,7 @@ def test_strip_citations_removes_tags_keeps_placeholder():
     out = strip_citations(text)
     assert "[източник:" not in out
     assert "[ИЗИСКВА ПРОВЕРКА]" in out
-    assert "Факт." in out  # интервалът пред точката е почистен
+    assert "Факт." in out  # Whitespace before punctuation is normalized.
 
 
 def test_clean_export_blocked_when_unverified(tmp_path, monkeypatch):
@@ -124,7 +119,7 @@ def test_clean_docx_contains_no_citation_tags(tmp_path, monkeypatch):
     assert "[ИЗИСКВА ПРОВЕРКА]" in full_text
 
 
-# --- 3. Бюджетен резерв -----------------------------------------------------
+# --- 3. Budget reservation --------------------------------------------------
 
 
 def test_worst_case_cost_scales_with_input_and_output():
@@ -133,7 +128,7 @@ def test_worst_case_cost_scales_with_input_and_output():
                                [{"role": "user", "content": "x" * 100_000}],
                                8000)
     assert big > small
-    # 200k символа вход ≈ 100k токена ≈ $0.30 + 8k изход ≈ $0.12
+    # 200k input characters are about 100k tokens, plus an 8k-token response.
     assert 0.3 < big < 1.0
 
 
@@ -143,7 +138,7 @@ def test_budget_reserve_blocks_call_that_could_overshoot(monkeypatch):
     monkeypatch.setattr(config, "MAX_BUDGET_USD", 0.05)
     monkeypatch.setitem(anthropic_client.usage, "input_tokens", 0)
     monkeypatch.setitem(anthropic_client.usage, "output_tokens", 0)
-    # голяма заявка: резервът сам по себе си надхвърля лимита → отказ ПРЕДИ call
+    # The reservation alone exceeds the cap, so reject before the call.
     with pytest.raises(anthropic_client.BudgetExceededError):
         anthropic_client.complete(
             system="s" * 200_000,

@@ -1,4 +1,4 @@
-"""Proposal writer — пише раздели един по един със strict citation prompt."""
+"""Write proposal sections with strict citation requirements."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from .rag_retriever import RetrievedChunk
 
 log = logging.getLogger(__name__)
 
-# Името на файла може да съдържа запетаи (реални имена от ЦАИС) — lazy match
-# до опционалното ", стр. N" в края. Споделя се с citation_checker.
+# Source names may contain commas, so match lazily up to the optional page
+# suffix. Shared with citation_checker.
 CITATION_RE = re.compile(
     r"\[източник:\s*([^\]]+?)\s*(?:,\s*стр\.\s*(\d+))?\s*\]"
 )
@@ -53,17 +53,13 @@ PATCH_SYSTEM_PROMPT = f"""Ти си експерт редактор на тех�
 
 @dataclass
 class PatchResult:
-    """Резултат от кръпкова ревизия (за логове/тестове)."""
+    """Summary of deterministic patch application."""
     applied: int
     failed_quotes: list[str]
 
 
 def apply_patches(text: str, patches: list[dict]) -> tuple[str, PatchResult]:
-    """Прилага кръпки чрез точна замяна на подниз (всяка по веднъж).
-
-    Кръпка, чийто quote не се намира дословно в текста, се пропуска и се
-    докладва — при такъв провал се пада обратно към пълно пренаписване.
-    """
+    """Apply each exact-substring patch once and report missing quotes."""
     applied = 0
     failed: list[str] = []
     for patch in patches:
@@ -82,13 +78,7 @@ def revise_with_patches(
     retrieved: dict[str, list[RetrievedChunk]],
     feedback: str,
 ) -> WrittenSection | None:
-    """Кръпкова ревизия: поправя само проблемните абзаци (много по-евтино
-    от пълно пренаписване — не плащаме повторно изхода на целия раздел).
-
-    Returns:
-        Нов WrittenSection, или None при провал (непарсваем JSON / ненамерен
-        quote) — тогава извикващият пада обратно към пълен write_section().
-    """
+    """Revise with patches, returning ``None`` when a full rewrite is required."""
     user_content = (
         f"ТЕКСТ НА РАЗДЕЛ {written.section.index} „{written.section.title}“:\n\n"
         f"{written.text}\n\n"
@@ -111,8 +101,7 @@ def revise_with_patches(
         return None
 
     if not patches:
-        # reviewer имаше забележки, но редакторът не върна кръпки —
-        # не приемаме мълчаливо стария текст за поправен
+        # Reviewer feedback without patches must not silently accept old text.
         log.warning("Редакторът не върна кръпки — пълно пренаписване")
         return None
 
@@ -173,18 +162,7 @@ def write_section(
     feedback: str | None = None,
     requirements: list[str] | None = None,
 ) -> WrittenSection:
-    """Пише (или преработва) един раздел от предложението.
-
-    Args:
-        section: Спецификация на раздела (от section_planner)
-        retrieved: Релевантни чанкове по колекция (от rag_retriever)
-        previous_text: При ревизия — предишният текст на раздела
-        feedback: При ревизия — забележките от citation_checker
-        requirements: Изисквания от матрицата, които разделът ТРЯБВА да покрие
-
-    Returns:
-        WrittenSection с готов текст + метаданни
-    """
+    """Write or fully revise one proposal section from supplied evidence."""
     target_chars = int(section.target_pages * config.CHARS_PER_PAGE)
     system = WRITER_SYSTEM_PROMPT.format(
         target_pages=section.target_pages, target_chars=target_chars

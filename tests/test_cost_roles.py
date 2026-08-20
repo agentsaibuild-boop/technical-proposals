@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Тестове за оптимизацията на разходите: модели по роли, отчитане по роли,
-кръпкови ревизии (без API — всичко е мокнато)."""
+"""Offline tests for role pricing, usage accounting, and patch revisions."""
 
 import pytest
 
@@ -15,7 +14,7 @@ from src.section_planner import Section
 
 @pytest.fixture(autouse=True)
 def _clean_usage():
-    """Изолация: нулира броячите преди и след всеки тест."""
+    """Reset usage counters before and after every test."""
     saved = dict(anthropic_client.usage)
     anthropic_client.usage.update(calls=0, input_tokens=0, output_tokens=0)
     anthropic_client.usage_by_role.clear()
@@ -25,7 +24,7 @@ def _clean_usage():
 
 
 # ---------------------------------------------------------------------------
-# resolve_model — роля → модел
+# resolve_model: role to model
 # ---------------------------------------------------------------------------
 
 
@@ -50,7 +49,7 @@ def test_reviewer_gets_haiku_direct_anthropic(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Цени по роли
+# Role pricing
 # ---------------------------------------------------------------------------
 
 
@@ -58,7 +57,7 @@ def test_prices_for_matches_family():
     assert anthropic_client._prices_for("anthropic/claude-haiku-4.5") == (1.0, 5.0)
     assert anthropic_client._prices_for("claude-sonnet-4-5") == (3.0, 15.0)
     assert anthropic_client._prices_for("claude-opus-4") == (5.0, 25.0)
-    # непознат модел → цените по подразбиране от config
+    # Unknown models use the default configuration prices.
     assert anthropic_client._prices_for("mistral-large") == (
         config.PRICE_INPUT_PER_MTOK,
         config.PRICE_OUTPUT_PER_MTOK,
@@ -66,7 +65,7 @@ def test_prices_for_matches_family():
 
 
 def test_per_role_cost_uses_each_models_prices():
-    # 1M input + 1M output на писар (Sonnet) и на проверител (Haiku)
+    # One million input and output tokens for writer and reviewer.
     anthropic_client._record_usage("writer", "claude-sonnet-4-5",
                                    1_000_000, 1_000_000)
     anthropic_client._record_usage("reviewer", "anthropic/claude-haiku-4.5",
@@ -79,15 +78,26 @@ def test_per_role_cost_uses_each_models_prices():
 
 
 def test_estimated_cost_fallback_without_roles():
-    # без записи по роли — старото поведение (цени от config)
+    # No role records retains the legacy configuration-price behavior.
     anthropic_client.usage.update(input_tokens=1_000_000, output_tokens=0)
     assert anthropic_client.estimated_cost() == pytest.approx(
         config.PRICE_INPUT_PER_MTOK
     )
 
 
+def test_worst_case_reservation_uses_resolved_model_prices():
+    messages = [{"role": "user", "content": "x" * 10_000}]
+    reviewer = anthropic_client.worst_case_call_cost(
+        "system", messages, 2_000, model="claude-haiku-4-5"
+    )
+    writer = anthropic_client.worst_case_call_cost(
+        "system", messages, 2_000, model="claude-sonnet-4-5"
+    )
+    assert reviewer < writer
+
+
 # ---------------------------------------------------------------------------
-# Кръпкови ревизии
+# Patch revisions
 # ---------------------------------------------------------------------------
 
 
@@ -128,7 +138,7 @@ def test_revise_with_patches_success(monkeypatch):
     assert revised is not None
     assert config.CITATION_PLACEHOLDER in revised.text
     assert revised.placeholder_count == 1
-    assert "Общи практики." in revised.text  # останалото е непипнато
+    assert "Общи практики." in revised.text  # Unrelated text remains untouched.
 
 
 def test_revise_with_patches_fallback_on_bad_json(monkeypatch):

@@ -1,13 +1,16 @@
-"""Section planner — чете тръжната документация и генерира план от раздели."""
+"""Build a structured proposal plan from tender documents."""
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 
 from . import anthropic_client, config
 
 log = logging.getLogger(__name__)
+
+VALID_REQUIRED_SOURCES = {"offers", "regulations", "tender", "schedule"}
 
 
 @dataclass
@@ -49,7 +52,7 @@ def build_planner_input(
     feedback: str | None = None,
     intake_context: str = "",
 ) -> str:
-    """Сглобява user съобщението за планера (отделено за тестове без API)."""
+    """Build the planner user message as a deterministic offline step."""
     if len(tender_summary) > config.PLANNER_CONTEXT_CHARS:
         log.warning(
             "Тръжната документация е %d символа — подавам първите %d",
@@ -73,21 +76,40 @@ def build_planner_input(
     return "".join(user_parts)
 
 
+def parse_plan_items(items: list[dict]) -> list[Section]:
+    """Normalize a model response into a safe, sequential section plan."""
+    sections: list[Section] = []
+    for index, item in enumerate(items, start=1):
+        raw_pages = item.get("target_pages", 2)
+        try:
+            target_pages = float(raw_pages)
+        except (TypeError, ValueError):
+            target_pages = 2.0
+        if not math.isfinite(target_pages) or target_pages <= 0:
+            target_pages = 2.0
+        raw_sources = item.get("required_sources", [])
+        sources = raw_sources if isinstance(raw_sources, list) else []
+        sections.append(
+            Section(
+                index=index,
+                title=str(item.get("title") or f"Раздел {index}").strip(),
+                brief=str(item.get("brief") or "").strip(),
+                target_pages=target_pages,
+                required_sources=list(dict.fromkeys(
+                    source for source in sources
+                    if isinstance(source, str) and source in VALID_REQUIRED_SOURCES
+                )),
+            )
+        )
+    return sections
+
+
 def plan_proposal(
     tender_summary: str,
     feedback: str | None = None,
     intake_context: str = "",
 ) -> list[Section]:
-    """Генерира план за предложение въз основа на тръжна документация.
-
-    Args:
-        tender_summary: Текст/резюме на тръжната документация
-        feedback: Опционална обратна връзка от потребителя за преработка на плана
-        intake_context: Резултати от входното интервю (класификация + отговори)
-
-    Returns:
-        Списък от Section обекти, в реда на писане
-    """
+    """Generate an ordered proposal plan from tender text and intake context."""
     user_message = build_planner_input(tender_summary, feedback, intake_context)
 
     raw = anthropic_client.complete(
@@ -98,13 +120,13 @@ def plan_proposal(
         role="planner",
     )
 
-    # суровият отговор се пази — при проблем с парсването се дебъгва без нов API call
+    # Persist the raw response so parse failures can be debugged without another API call.
     config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     (config.PROCESSED_DIR / "_plan_raw.txt").write_text(raw, encoding="utf-8")
 
     items, method = anthropic_client.extract_json_array_ex(raw)
 
-    # Sanity checks — отрязан или подозрително къс план НЕ се приема мълчаливо
+    # Do not silently accept a truncated or suspiciously short plan.
     if method == "truncated" or anthropic_client.last_meta.get("truncated"):
         raise ValueError(
             f"Планът е отрязан по max_tokens ({len(items)} раздела се парснаха). "
@@ -118,17 +140,7 @@ def plan_proposal(
             "е в processed/_plan_raw.txt."
         )
 
-    sections: list[Section] = []
-    for i, item in enumerate(items, start=1):
-        sections.append(
-            Section(
-                index=i,  # преномерация — гарантирано уникални, последователни
-                title=str(item.get("title", f"Раздел {i}")).strip(),
-                brief=str(item.get("brief", "")).strip(),
-                target_pages=float(item.get("target_pages", 2)),
-                required_sources=list(item.get("required_sources", [])),
-            )
-        )
+    sections = parse_plan_items(items)
     log.info("План: %d раздела, общо %.0f страници",
              len(sections), sum(s.target_pages for s in sections))
     return sections

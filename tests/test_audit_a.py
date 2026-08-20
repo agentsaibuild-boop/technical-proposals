@@ -1,4 +1,4 @@
-"""Тестове за одит (a) — fail-closed извличане/свързване на изискванията."""
+"""Fail-closed requirement extraction and mapping tests."""
 
 import pytest
 
@@ -11,7 +11,7 @@ def _req(req_id: str, text: str) -> rm.Requirement:
 
 
 def test_mapping_missing_ids_fails_closed():
-    mapping = {"R-001": [1]}  # R-002 липсва от отговора на модела
+    mapping = {"R-001": [1]}  # R-002 is absent from the model response.
     with pytest.raises(ValueError, match="непълно"):
         rm.check_mapping_complete(["R-001", "R-002"], mapping)
 
@@ -19,13 +19,13 @@ def test_mapping_missing_ids_fails_closed():
 def test_mapping_complete_passes():
     rm.check_mapping_complete(
         ["R-001", "R-002"], {"R-001": [1], "R-002": []}
-    )  # празен списък = отговорено „непокрито“; липса = неотговорено
+    )  # Empty means uncovered; a missing ID means unanswered.
 
 
 def test_dedupe_removes_overlap_duplicates():
     reqs = [
         _req("R-001", "Срок за изпълнение не по-дълъг от 180 дни"),
-        _req("R-002", "срок  за изпълнение не по-дълъг от 180 дни  "),  # дубл.
+        _req("R-002", "срок  за изпълнение не по-дълъг от 180 дни  "),  # Duplicate.
         _req("R-003", "Друго изискване"),
     ]
     unique = rm.dedupe(reqs)
@@ -52,7 +52,7 @@ def test_extraction_autosplits_on_truncation(monkeypatch):
     def fake_complete(**kw):
         content = kw["messages"][0]["content"]
         calls.append(len(content))
-        # големите части преливат; малките успяват
+        # Large chunks truncate; smaller chunks succeed.
         if len(content) > 12_000:
             anthropic_client.last_meta["truncated"] = True
             return "["
@@ -61,13 +61,13 @@ def test_extraction_autosplits_on_truncation(monkeypatch):
 
     monkeypatch.setattr(anthropic_client, "complete", fake_complete)
     reqs = rm.extract_from_document("ТС.docx", "х" * 20_000, 0)
-    assert len(reqs) >= 2  # разделено и извлечено от всяка половина
-    assert any(c > 12_000 for c in calls)  # първо е опитано цялото
+    assert len(reqs) >= 2  # Extracted from both halves.
+    assert any(c > 12_000 for c in calls)  # The whole input is attempted first.
     assert all(r.rtype == "mandatory" for r in reqs)
 
 
 def test_extraction_overlap_windows_cover_whole_document(monkeypatch):
-    """Частите се застъпват и покриват целия документ."""
+    """Overlapping extraction windows cover the entire document."""
     from src import anthropic_client
 
     seen_parts: list[str] = []
@@ -79,9 +79,9 @@ def test_extraction_overlap_windows_cover_whole_document(monkeypatch):
     monkeypatch.setattr(anthropic_client, "complete", fake_complete)
     monkeypatch.setitem(anthropic_client.last_meta, "truncated", False)
 
-    doc = "х" * (rm.EXTRACT_CHUNK_CHARS * 2)  # 2 пълни части
+    doc = "х" * (rm.EXTRACT_CHUNK_CHARS * 2)  # Two full extraction windows.
     rm.extract_from_document("ТС.docx", doc, 0)
     assert len(seen_parts) >= 2
-    # втората част започва ПРЕДИ края на първата (застъпване)
+    # The second part starts before the first part ends (overlap).
     assert f"част от символ {rm.EXTRACT_CHUNK_CHARS - rm.EXTRACT_OVERLAP_CHARS}" \
         in seen_parts[1]

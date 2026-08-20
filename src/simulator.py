@@ -1,13 +1,4 @@
-"""Симулационен режим — локален заместител на AI отговорите (без API, $0).
-
-Активира се със SIMULATION_MODE=1 в средата/.env. Целта е РЕПЕТИЦИЯ на целия
-процес: реално индексиране, реален retrieval, реална валидация на цитати,
-checkpoint-и, гейтове, експорт — но текстът се сглобява детерминирано от
-реално извлечените откъси, вместо да се пише от модел.
-
-⚠️ Симулираният текст НЕ подлежи на оценка за качество. Симулацията доказва,
-че машината работи, не че пише добре — виж benchmark/PROTOCOL.md.
-"""
+"""Provide deterministic local model substitutes for workflow rehearsal."""
 
 from __future__ import annotations
 
@@ -30,12 +21,12 @@ SIM_NOTE = "(симулация — текстът е сглобен от реа
 
 
 def simulate(system: str, messages: list[dict], max_tokens: int) -> str:
-    """Диспечер по типа на заявката (разпознава се по системния промпт)."""
+    """Dispatch by request type inferred from the system prompt."""
     user = str(messages[-1].get("content", "")) if messages else ""
     if "генерирай детайлен план" in system:
         return _plan()
     if "експерт редактор" in system:
-        return "[]"  # без кръпки → извикващият пада към пълно пренаписване
+        return "[]"  # No patches causes the caller to fall back to a full rewrite.
     if "експерт писар" in system:
         return _section(user)
     if "независим reviewer" in system:
@@ -80,7 +71,7 @@ def _plan() -> str:
 
 
 def _section(user: str) -> str:
-    """Сглобява раздел от реалните откъси в съобщението → реални цитати."""
+    """Build a section from supplied excerpts while retaining citations."""
     pairs = _SOURCE_BLOCK_RE.findall(user)
     parts = [
         f"## Въведение\n\nНастоящият раздел е генериран в симулационен режим "
@@ -101,7 +92,7 @@ def _intake(user: str) -> str:
     classifications = []
     for name in _FILE_RE.findall(user):
         low = name.lower()
-        # редът има значение: „Изисквания към ТП“ съдържа и „предложение“
+        # Ordering matters because one label contains the other label's keyword.
         if "специфика" in low:
             cls = "tehnicheska_specifikacia"
         elif "методика" in low or "съотношение" in low:

@@ -1,4 +1,4 @@
-"""RAG retriever — семантично търсене в ChromaDB с цитати."""
+"""Semantic retrieval from ChromaDB with citeable source metadata."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 
 from . import config
-from .document_indexer import get_collection
+from .document_indexer import embed_texts, get_collection
 
 log = logging.getLogger(__name__)
 
@@ -28,32 +28,50 @@ def retrieve(
     query: str,
     collection_name: str,
     top_k: int = 5,
+    query_embedding: list[float] | None = None,
 ) -> list[RetrievedChunk]:
-    """Връща top_k най-релевантни чанкове + цитати."""
+    """Return relevant, citeable chunks ordered by vector similarity."""
+    if not query.strip() or top_k <= 0:
+        return []
     col = get_collection(collection_name)
     count = col.count()
     if count == 0:
         return []
 
+    query_input = (
+        {"query_embeddings": [query_embedding]}
+        if query_embedding is not None
+        else {"query_texts": [query]}
+    )
     result = col.query(
-        query_texts=[query],
+        **query_input,
         n_results=min(top_k, count),
         include=["documents", "metadatas", "distances"],
     )
 
+    documents = result.get("documents") or [[]]
+    metadatas = result.get("metadatas") or [[]]
+    distances = result.get("distances") or [[]]
     chunks: list[RetrievedChunk] = []
+    seen: set[tuple[str, int | None, str]] = set()
     for text, meta, distance in zip(
-        result["documents"][0], result["metadatas"][0], result["distances"][0]
+        documents[0] or [], metadatas[0] or [], distances[0] or []
     ):
-        score = 1.0 - float(distance)  # cosine distance → сходство
+        score = 1.0 - float(distance)
         if score < config.MIN_RETRIEVAL_SCORE:
-            continue  # нерелевантни резултати не стигат до писаря
-        page = meta.get("page")
+            continue
+        page = (meta or {}).get("page")
+        page = None if page in (None, -1) else int(page)
+        source = str((meta or {}).get("source", "?"))
+        key = (source, page, str(text))
+        if key in seen:
+            continue
+        seen.add(key)
         chunks.append(
             RetrievedChunk(
-                text=text,
-                source=str(meta.get("source", "?")),
-                page=None if page in (None, -1) else int(page),
+                text=str(text),
+                source=source,
+                page=page,
                 score=score,
             )
         )
@@ -73,22 +91,24 @@ def retrieve_for_section(
     section_brief: str,
     required_sources: list[str] | None = None,
 ) -> dict[str, list[RetrievedChunk]]:
-    """Извлича релевантни чанкове за един раздел.
+    """Retrieve evidence for a planned section.
 
-    Args:
-        required_sources: от плана — кои колекции са нужни за раздела
-            (подмножество на "offers"/"regulations"/"tender"/"schedule").
-            Празно/None или без валидни стойности → търси във всички.
-
-    Returns:
-        {"offers": [...], "regulations": [...], "tender": [...], "schedule": [...]}
-        (ключове само за търсените колекции)
+    Empty ``required_sources`` requests all collections. Unknown source names
+    are ignored so older or partially generated plans remain usable.
     """
     query = f"{section_title}. {section_brief}".strip()
-    wanted = [s for s in (required_sources or []) if s in _COLLECTION_MAP]
+    wanted = list(dict.fromkeys(
+        s for s in (required_sources or []) if s in _COLLECTION_MAP
+    ))
     if not wanted:
         wanted = list(_COLLECTION_MAP)
+    query_embedding = embed_texts([query])[0]
     return {
-        key: retrieve(query, _COLLECTION_MAP[key][0], top_k=_COLLECTION_MAP[key][1])
+        key: retrieve(
+            query,
+            _COLLECTION_MAP[key][0],
+            top_k=_COLLECTION_MAP[key][1],
+            query_embedding=query_embedding,
+        )
         for key in wanted
     }

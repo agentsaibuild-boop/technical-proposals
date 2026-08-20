@@ -1,4 +1,4 @@
-"""Тестове за входното интервю (Tier 2) — без API заявки."""
+"""Offline tests for the Tier 2 intake interview."""
 
 import json
 
@@ -40,7 +40,7 @@ def test_parse_analysis():
 def test_missing_structure_classes():
     result = intake.parse_analysis(MOCK_RESPONSE)
     missing = result.missing_structure_classes()
-    # има образец, липсват документация и методика
+    # The template is present, while instructions and methodology are missing.
     assert intake.INTAKE_CLASSES["obrazec_tp"] not in missing
     assert intake.INTAKE_CLASSES["dokumentacia_ukazania"] in missing
     assert intake.INTAKE_CLASSES["metodika"] in missing
@@ -52,16 +52,16 @@ def test_answers_roundtrip_and_planner_context(tmp_path, monkeypatch):
     intake.save_result(result)
     intake.save_answers({
         "Каква техника може да бъде ангажирана?": "2 багера, 1 асфалтополагач",
-        "Празен въпрос": "   ",  # празните се пропускат
+        "Празен въпрос": "   ",  # Empty answers are omitted.
     })
 
     context = intake.build_planner_context()
     assert "2 багера" in context
     assert "Празен въпрос" not in context
-    assert "tehnicheska_specifikacia" not in context  # човешки етикети, не кодове
+    assert "tehnicheska_specifikacia" not in context  # Human labels, not codes.
     assert intake.INTAKE_CLASSES["tehnicheska_specifikacia"] in context
     assert "ЛИПСВАЩИ" in context
-    assert "Образец.docx" in context  # от skipped
+    assert "Образец.docx" in context  # Included from skipped questions.
 
 
 def test_planner_input_includes_intake_context():
@@ -82,7 +82,7 @@ def test_completeness_prefers_intake_classification(tmp_path, monkeypatch):
     from src import chat_handler
 
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
-    # файлът се казва „произволно.docx“, но интервюто го класифицира като методика
+    # Content classification takes priority over a misleading filename.
     intake.save_result(intake.IntakeResult(
         classifications=[
             {"file": "произволно1.docx", "class": "dokumentacia_ukazania"},

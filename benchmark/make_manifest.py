@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Генерира run_manifest.json — замразява какво точно е тествано.
+"""Generate run_manifest.json to record exact benchmark inputs and results.
 
-Употреба (от корена на проекта):
-    .venv\\Scripts\\python benchmark\\make_manifest.py                     # преди пускане
-    .venv\\Scripts\\python benchmark\\make_manifest.py --cost 11.40 --duration 95   # след края
+Usage from the project root:
+    .venv\\Scripts\\python benchmark\\make_manifest.py
+    .venv\\Scripts\\python benchmark\\make_manifest.py --cost 11.40 --duration 95
 """
 
 from __future__ import annotations

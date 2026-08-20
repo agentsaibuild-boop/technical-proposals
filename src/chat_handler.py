@@ -1,12 +1,7 @@
-"""Chat handler — оркестрация на пълния workflow за Streamlit UI.
-
-Индексиране → план → писане (validate + review loop, checkpoint на диск,
-бюджетен лимит) → експорт.
-"""
+"""Orchestrate indexing, planning, writing, review, checkpoints, and export."""
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -27,27 +22,32 @@ from .anthropic_client import BudgetExceededError
 from .citation_checker import CitationIssue
 from .proposal_writer import WrittenSection, revise_with_patches, write_section
 from .section_planner import Section, plan_proposal
+from .storage import InvalidStateError, delete_if_exists, read_json, write_json
 
 log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Качване и индексиране
+# Uploading and indexing
 # ---------------------------------------------------------------------------
 
 
 def save_uploads(uploaded_files, subdir: str) -> list[Path]:
-    """Записва Streamlit UploadedFile обекти в uploads/<subdir>/.
-
-    Ако файлът е заключен (отворен в Word/преглед), но на диска вече лежи
-    копие със същото съдържание — ползва се то, вместо да гърми.
-    """
+    """Persist unique Streamlit uploads under ``uploads/<subdir>``."""
     target = config.UPLOADS_DIR / subdir
     target.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for uf in uploaded_files or []:
-        path = target / uf.name
+        name = Path(uf.name).name
+        if not name:
+            raise ValueError("Uploaded file has no filename.")
+        path = target / name
         data = bytes(uf.getbuffer())
+        if path.exists() and path.read_bytes() != data:
+            raise ValueError(
+                f"Duplicate filename with different content: {name}. "
+                "Rename one of the files before uploading."
+            )
         try:
             path.write_bytes(data)
         except PermissionError:
@@ -56,34 +56,26 @@ def save_uploads(uploaded_files, subdir: str) -> list[Path]:
                          path.name)
             else:
                 raise PermissionError(
-                    f"„{uf.name}“ е отворен в друга програма (Word/преглед). "
+                    f"„{name}“ е отворен в друга програма (Word/преглед). "
                     "Затвори я и опитай отново."
                 )
-        paths.append(path)
+        if path not in paths:
+            paths.append(path)
     return paths
 
 
 def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
-    """Индексира тръжната документация (нова поръчка → нулира колекцията).
-
-    Returns:
-        (брой чанкове, обединен Markdown текст за planner-а, предупреждения)
-    """
+    """Replace the current tender index and return its combined text."""
     document_indexer.reset_collection(config.COLLECTION_TENDER)
-    total = 0
-    texts: list[str] = []
-    for path in paths:
-        md_path = document_indexer.convert_to_markdown(path)
-        chunks = document_indexer.chunk_markdown(md_path, source_name=path.name)
-        total += document_indexer._index_chunks(chunks, config.COLLECTION_TENDER)
-        texts.append(md_path.read_text(encoding="utf-8"))
-    combined = "\n\n".join(texts)
-    # пази се на диск → tender-ът оцелява рестарт на приложението
-    tender_text_path().write_text(combined, encoding="utf-8")
-    tender_files_path().write_text(
-        json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
+    total, markdown_paths = document_indexer.index_paths(
+        paths, config.COLLECTION_TENDER
     )
-    # нова поръчка → интервюто, матрицата и фактите от старата не важат
+    texts = [path.read_text(encoding="utf-8") for path in markdown_paths]
+    combined = "\n\n".join(texts)
+    # Persist the tender so it survives an application restart.
+    tender_text_path().write_text(combined, encoding="utf-8")
+    write_json(tender_files_path(), [path.name for path in paths])
+    # A new tender invalidates the prior interview, matrix, and facts.
     intake.clear()
     requirements_matrix.clear()
     facts_registry.clear()
@@ -100,9 +92,8 @@ def tender_files_path() -> Path:
     return config.PROCESSED_DIR / "_tender_files.json"
 
 
-# Категории документи, нужни за правилен план („няма как да се създаде
-# правилно ТП само по Техническа спецификация“ — изискванията към
-# съдържанието му са в Документацията/Образеца/Методиката)
+# Document categories required for a structurally correct plan. A technical
+# specification alone does not define the proposal structure.
 _TENDER_DOC_CATEGORIES = {
     "Документация/Указания към участниците": ("документац", "указани",
                                               "изисквания"),
@@ -112,20 +103,13 @@ _TENDER_DOC_CATEGORIES = {
 
 
 def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
-    """Връща списък от липсващи категории тръжни документи.
-
-    Предпочита съдържателната класификация от входното интервю (ако е
-    правено); иначе пада до евристика по имена на файлове. Празен списък =
-    всичко нужно за структурата на ТП изглежда налично.
-    """
+    """Return missing tender categories using intake data or filename heuristics."""
     if file_names is None:
         result = intake.load_result()
         if result is not None and result.classifications:
             return result.missing_structure_classes()
         path = tender_files_path()
-        file_names = (
-            json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-        )
+        file_names = read_json(path, [])
     lowered = [n.lower() for n in file_names]
     missing = []
     for label, keywords in _TENDER_DOC_CATEGORIES.items():
@@ -135,16 +119,12 @@ def check_tender_completeness(file_names: list[str] | None = None) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Статус на входа — какво липсва, преди да се харчи за план/писане
+# Input status before spending on planning or writing.
 # ---------------------------------------------------------------------------
 
 
 def input_status() -> list[str]:
-    """Предупреждения за липсващи входни данни (по ревюто на професионалиста).
-
-    Не блокира (блокадите са отделно: гейтът за структурни документи преди
-    план и експортните гейтове) — прави липсите ВИДИМИ, преди да се харчи.
-    """
+    """Return non-blocking warnings for missing workflow inputs."""
     warnings: list[str] = []
 
     if document_indexer.collection_count(config.COLLECTION_TENDER) == 0:
@@ -152,7 +132,7 @@ def input_status() -> list[str]:
             "Няма индексирана тръжна документация — качи документите на "
             "поръчката в слот 1 и натисни 📥."
         )
-        return warnings  # без поръчка останалите проверки нямат смисъл
+        return warnings  # Remaining checks are meaningless without a tender.
 
     missing_docs = check_tender_completeness()
     if missing_docs:
@@ -206,20 +186,20 @@ def input_status() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Входно интервю
+# Intake interview
 # ---------------------------------------------------------------------------
 
 
 def run_intake() -> intake.IntakeResult:
-    """Класифицира качените тръжни документи и генерира въпросите (1 API call)."""
-    documents = _load_documents(tender_files_path())
+    """Classify tender documents and generate intake questions."""
+    documents = _load_documents(tender_files_path(), config.UPLOADS_DIR / "tender")
     if not documents:
         raise RuntimeError("Няма индексирана тръжна документация.")
     return intake.analyze(documents)
 
 
 def load_tender_text() -> str | None:
-    """Възстановява текста на текущата поръчка след рестарт (ако има)."""
+    """Load persisted tender text after an application restart."""
     path = tender_text_path()
     if path.exists():
         return path.read_text(encoding="utf-8")
@@ -227,14 +207,10 @@ def load_tender_text() -> str | None:
 
 
 def index_schedule(paths: list[Path]) -> tuple[int, list[str]]:
-    """Индексира линейния график (нулира колекцията)."""
+    """Replace the current schedule index."""
     document_indexer.reset_collection(config.COLLECTION_SCHEDULE)
-    total = sum(
-        document_indexer.index_file(p, config.COLLECTION_SCHEDULE) for p in paths
-    )
-    schedule_files_path().write_text(
-        json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
-    )
+    total, _ = document_indexer.index_paths(paths, config.COLLECTION_SCHEDULE)
+    write_json(schedule_files_path(), [path.name for path in paths])
     return total, document_indexer.pop_warnings()
 
 
@@ -243,33 +219,33 @@ def schedule_files_path() -> Path:
     return config.PROCESSED_DIR / "_schedule_files.json"
 
 
-def _load_documents(files_json: Path) -> list[tuple[str, str]]:
-    """[(име, текст), ...] за записаните файлове от processed/ md версиите."""
-    if not files_json.exists():
-        return []
+def _load_documents(
+    files_json: Path, source_dir: Path
+) -> list[tuple[str, str]]:
+    """Load saved documents from their source-specific Markdown artifacts."""
     documents: list[tuple[str, str]] = []
-    for name in json.loads(files_json.read_text(encoding="utf-8")):
-        md_path = config.PROCESSED_DIR / f"{Path(name).stem}.md"
+    for name in read_json(files_json, []):
+        md_path = document_indexer.markdown_path(source_dir / name)
         if md_path.exists():
             documents.append((name, md_path.read_text(encoding="utf-8")))
     return documents
 
 
 # ---------------------------------------------------------------------------
-# Матрица на изискванията + Регистър на фактите (Tier 3)
+# Requirements matrix and facts registry (Tier 3)
 # ---------------------------------------------------------------------------
 
 
 def run_requirements_extraction() -> list[requirements_matrix.Requirement]:
-    """Извлича изискванията от тръжните документи (API; ~$0.50–2 според обема)."""
-    documents = _load_documents(tender_files_path())
+    """Extract requirements from the persisted tender documents."""
+    documents = _load_documents(tender_files_path(), config.UPLOADS_DIR / "tender")
     if not documents:
         raise RuntimeError("Няма индексирана тръжна документация.")
     return requirements_matrix.extract_all(documents)
 
 
 def map_requirements(plan: list[Section]) -> requirements_matrix.CoverageReport:
-    """Свързва изискванията с плана и връща отчет за покритието (1 API call)."""
+    """Map saved requirements to a plan and return its coverage report."""
     requirements = requirements_matrix.load()
     if not requirements:
         raise RuntimeError("Първо извлечи изискванията.")
@@ -278,9 +254,11 @@ def map_requirements(plan: list[Section]) -> requirements_matrix.CoverageReport:
 
 
 def propose_facts() -> list[facts_registry.Fact]:
-    """AI предлага канонични факти от поръчката + графика (1 API call, ~$0.30)."""
-    documents = _load_documents(tender_files_path()) + _load_documents(
-        schedule_files_path()
+    """Propose canonical facts from tender and schedule documents."""
+    documents = _load_documents(
+        tender_files_path(), config.UPLOADS_DIR / "tender"
+    ) + _load_documents(
+        schedule_files_path(), config.UPLOADS_DIR / "schedule"
     )
     if not documents:
         raise RuntimeError("Няма индексирани документи.")
@@ -288,7 +266,7 @@ def propose_facts() -> list[facts_registry.Fact]:
 
 
 def reindex_archive() -> tuple[int, list[str]]:
-    """Преиндексира архива от нулата (премахнати файлове не оставят чанкове)."""
+    """Rebuild the prior-offer index from disk."""
     document_indexer.reset_collection(config.COLLECTION_OFFERS)
     if not config.ARCHIVE_DIR.exists():
         return 0, []
@@ -297,7 +275,7 @@ def reindex_archive() -> tuple[int, list[str]]:
 
 
 def reindex_knowledge() -> tuple[int, list[str]]:
-    """Преиндексира нормативите от нулата."""
+    """Rebuild the regulations index from disk."""
     document_indexer.reset_collection(config.COLLECTION_REGULATIONS)
     if not config.KNOWLEDGE_DIR.exists():
         return 0, []
@@ -308,7 +286,7 @@ def reindex_knowledge() -> tuple[int, list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# План
+# Planning
 # ---------------------------------------------------------------------------
 
 
@@ -323,27 +301,21 @@ def generate_plan(tender_text: str, feedback: str | None = None) -> list[Section
         feedback=feedback,
         intake_context=intake.build_planner_context(),
     )
-    clear_checkpoints()  # нов план → старите checkpoint-и не важат
-    _plan_path().write_text(
-        json.dumps([vars(s) for s in plan], ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
+    clear_checkpoints()  # A new plan invalidates old checkpoints.
+    write_json(_plan_path(), [vars(section) for section in plan])
     return plan
 
 
 def load_plan() -> list[Section] | None:
-    """Възстановява плана след рестарт на приложението (ако има)."""
-    path = _plan_path()
-    if not path.exists():
+    """Load a persisted plan after an application restart."""
+    data = read_json(_plan_path(), None)
+    if data is None:
         return None
-    try:
-        return [Section(**d) for d in json.loads(path.read_text(encoding="utf-8"))]
-    except Exception:
-        return None
+    return [Section(**item) for item in data]
 
 
 # ---------------------------------------------------------------------------
-# Писане: validate + review loop
+# Writing: validation and review loop
 # ---------------------------------------------------------------------------
 
 
@@ -353,21 +325,17 @@ class SectionReport:
     issues: list[CitationIssue] = field(default_factory=list)
     revisions: int = 0
     sanitized_citations: int = 0
-    warnings: list[str] = field(default_factory=list)  # приложимост и др.
-    evidence: dict = field(default_factory=dict)  # {група: [{source,page,text}]}
+    warnings: list[str] = field(default_factory=list)  # Non-blocking review notes.
+    evidence: dict = field(default_factory=dict)  # Grouped retrieved evidence.
 
     @property
     def verified(self) -> bool:
-        """True само ако няма проблеми и никой цитат не е бил отхвърлен.
-
-        warnings (приложимост на минали оферти) не блокират — те са за
-        човешка преценка.
-        """
+        """Return whether validation found no blocking citation problems."""
         return not self.issues and self.sanitized_citations == 0
 
 
 def _check(written: WrittenSection, retrieved) -> list[CitationIssue]:
-    """Пълна проверка: детерминирана валидация на цитатите + AI reviewer."""
+    """Run deterministic citation validation and model review."""
     issues = citation_checker.validate_citations(written.text, retrieved)
     issues += citation_checker.review_section(written, retrieved)
     return issues
@@ -385,17 +353,16 @@ def _serialize_evidence(retrieved) -> dict:
 
 
 def write_one_section(section: Section) -> SectionReport:
-    """Retrieve (+факти) → write (с изисквания) → (validate + review) →
-    (revise)* → sanitize → предупреждения за приложимост."""
+    """Retrieve, write, review, revise, and sanitize one section."""
     retrieved = rag_retriever.retrieve_for_section(
         section.title, section.brief, section.required_sources
     )
-    # одобрените канонични факти влизат като приоритетен източник
+    # Approved canonical facts are injected as the highest-priority source.
     facts_chunk = facts_registry.approved_facts_chunk()
     if facts_chunk is not None:
         retrieved = {"facts": [facts_chunk], **retrieved}
 
-    # изискванията от матрицата, които този раздел трябва да покрие
+    # Matrix requirements that this section must cover.
     section_reqs = requirements_matrix.requirements_for_section(section.index)
     req_texts = [f"[{r.rtype}] {r.text}" for r in section_reqs] or None
 
@@ -405,7 +372,7 @@ def write_one_section(section: Section) -> SectionReport:
     issues = _check(written, retrieved)
     while issues and revisions < config.MAX_REVISION_ROUNDS:
         feedback = citation_checker.format_feedback(issues)
-        # първо кръпки (плаща се само поправеното), при провал — пълен rewrite
+        # Try patches first; a failure falls back to a full rewrite.
         patched = revise_with_patches(written, retrieved, feedback)
         if patched is not None:
             written = patched
@@ -417,7 +384,7 @@ def write_one_section(section: Section) -> SectionReport:
         revisions += 1
         issues = _check(written, retrieved)
 
-    # Последна защита: остатъчни невалидни цитати се заменят с плейсхолдера
+    # Last defense: replace remaining invalid citations with the placeholder.
     clean_text, sanitized = citation_checker.sanitize_citations(
         written.text, retrieved
     )
@@ -444,7 +411,7 @@ def write_one_section(section: Section) -> SectionReport:
 
 
 # ---------------------------------------------------------------------------
-# Checkpoints — всеки завършен раздел се пази на диск
+# Checkpoints: persist every completed section to disk.
 # ---------------------------------------------------------------------------
 
 
@@ -465,26 +432,25 @@ def save_checkpoint(report: SectionReport) -> None:
         "warnings": report.warnings,
         "evidence": report.evidence,
     }
-    _checkpoint_path(report.written.section.index).write_text(
-        json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    write_json(_checkpoint_path(report.written.section.index), data)
 
 
 def load_checkpoints(plan: list[Section]) -> dict[int, SectionReport]:
-    """Зарежда checkpoint-и, съвпадащи с плана (по индекс + заглавие)."""
+    """Load checkpoints matching the current plan by index and title."""
     by_index = {s.index: s for s in plan}
     reports: dict[int, SectionReport] = {}
     if not config.CHECKPOINT_DIR.exists():
         return reports
     for path in sorted(config.CHECKPOINT_DIR.glob("section_*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = read_json(path, None)
             section = Section(**data["section"])
-        except Exception:
+        except (InvalidStateError, KeyError, TypeError, ValueError) as exc:
+            log.warning("Skipping invalid checkpoint %s: %s", path.name, exc)
             continue
         current = by_index.get(section.index)
         if current is None or current.title != section.title:
-            continue  # checkpoint от друг план
+            continue  # Checkpoint belongs to a different plan.
         written = WrittenSection(
             section=section,
             text=data["text"],
@@ -505,7 +471,7 @@ def load_checkpoints(plan: list[Section]) -> dict[int, SectionReport]:
 def clear_checkpoints() -> None:
     if config.CHECKPOINT_DIR.exists():
         for path in config.CHECKPOINT_DIR.glob("section_*.json"):
-            path.unlink()
+            delete_if_exists(path)
 
 
 def write_full_proposal(
@@ -513,15 +479,7 @@ def write_full_proposal(
     progress_cb: Callable[[int, int, str], None] | None = None,
     resume: bool = True,
 ) -> tuple[list[SectionReport], str | None]:
-    """Пише разделите от плана; продължава от checkpoint-и при resume.
-
-    Всеки завършен раздел се записва на диск ВЕДНАГА — прекъсване (грешка,
-    бюджетен лимит, затворен браузър) не губи платена работа.
-
-    Returns:
-        (reports, stop_message) — stop_message е None при пълно завършване,
-        иначе обяснение защо процесът е спрян по-рано.
-    """
+    """Write planned sections, optionally resuming from matching checkpoints."""
     done = load_checkpoints(plan) if resume else {}
     reports: list[SectionReport] = []
     todo = [s for s in plan if s.index not in done]
@@ -546,7 +504,7 @@ def write_full_proposal(
 
 
 # ---------------------------------------------------------------------------
-# Експорт
+# Export
 # ---------------------------------------------------------------------------
 
 
@@ -557,12 +515,7 @@ def export(
     mode: str = "draft",
     approved_despite_issues: bool = False,
 ) -> Path:
-    """Експортира DOCX.
-
-    mode="draft": винаги позволен — воден знак, цитати, приложение с проблеми.
-    mode="clean": цитатите се премахват; БЛОКИРАН при неверифицирани раздели,
-        освен ако потребителят изрично не е одобрил (approved_despite_issues).
-    """
+    """Export a draft or gated clean DOCX proposal."""
     if mode == "clean":
         unverified = [r for r in reports if not r.verified]
         if unverified and not approved_despite_issues:
@@ -575,7 +528,7 @@ def export(
                 f"раздела ({titles}...). Прегледай ги в работната версия или "
                 "одобри изрично експорта."
             )
-        # покритие по матрицата на изискванията (ако е правена)
+        # Requirement-matrix coverage, when extraction has been run.
         requirements = requirements_matrix.load()
         if requirements and not approved_despite_issues:
             coverage = requirements_matrix.coverage_report(requirements)

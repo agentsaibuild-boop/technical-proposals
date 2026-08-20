@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 from .proposal_writer import CITATION_RE, WrittenSection
+from .requirements_matrix import REQUIREMENT_TAG_RE
 
 log = logging.getLogger(__name__)
 
@@ -18,16 +21,36 @@ class UnverifiedExportError(RuntimeError):
     """Raised when clean export is requested without required approval."""
 
 
+def proposal_output_path(
+    output_dir: Path,
+    mode: str,
+    *,
+    now: datetime | None = None,
+    unique_token: str | None = None,
+) -> Path:
+    """Return a collision-resistant proposal output path.
+
+    The optional values make naming deterministic in tests. Production callers
+    receive microsecond precision plus a random suffix, so rapid retries cannot
+    overwrite an earlier export.
+    """
+    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S_%f")
+    token = unique_token or uuid4().hex[:8]
+    suffix = "chista" if mode == "clean" else "rabotna"
+    return output_dir / f"tehnichesko_predlozhenie_{suffix}_{timestamp}_{token}.docx"
+
+
 def strip_citations(text: str) -> str:
-    """Remove working citation tags and normalize surrounding whitespace."""
+    """Remove working citation and requirement tags and normalize whitespace."""
     text = CITATION_RE.sub("", text)
+    text = REQUIREMENT_TAG_RE.sub("", text)
     text = re.sub(r"[ \t]+([.,;:!?])", r"\1", text)  # " ." → "."
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"[ \t]+$", "", text, flags=re.MULTILINE)
     return text
 
 
-def _setup_styles(document) -> None:
+def _setup_styles(document: Any) -> None:
     """Configure the formal Times New Roman document style."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt
@@ -44,7 +67,7 @@ def _setup_styles(document) -> None:
         style.font.size = Pt(size)
 
 
-def _add_watermark_header(document) -> None:
+def _add_watermark_header(document: Any) -> None:
     """Add a draft watermark to every page header."""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
@@ -58,7 +81,12 @@ def _add_watermark_header(document) -> None:
         run.font.color.rgb = RGBColor(0xB0, 0x30, 0x20)
 
 
-def _add_title_page(document, title: str, metadata: dict | None, draft: bool) -> None:
+def _add_title_page(
+    document: Any,
+    title: str,
+    metadata: dict[str, Any] | None,
+    draft: bool,
+) -> None:
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
 
@@ -86,7 +114,7 @@ def _add_title_page(document, title: str, metadata: dict | None, draft: bool) ->
     document.add_page_break()
 
 
-def _add_markdown_ish(document, text: str) -> None:
+def _add_markdown_ish(document: Any, text: str) -> None:
     """Render the writer's limited Markdown headings and lists."""
     for raw_line in text.split("\n"):
         line = raw_line.rstrip()
@@ -105,7 +133,7 @@ def _add_markdown_ish(document, text: str) -> None:
             document.add_paragraph(stripped)
 
 
-def _add_issues_annex(document, reports) -> None:
+def _add_issues_annex(document: Any, reports: list[Any]) -> None:
     """Append unresolved verification issues to draft output."""
     problem_reports = [r for r in reports if not r.verified]
     if not problem_reports:
@@ -134,9 +162,9 @@ def export_proposal(
     sections: list[WrittenSection],
     output_path: Path,
     title: str = "Техническо предложение",
-    metadata: dict | None = None,
+    metadata: dict[str, Any] | None = None,
     mode: str = "draft",
-    reports=None,
+    reports: list[Any] | None = None,
 ) -> Path:
     """Export proposal sections to a draft or clean DOCX file."""
     import docx

@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.pytest-tmp*/
 .coverage
 htmlcov/
 
@@ -47,4 +48,6 @@ logs/
 # Бенчмарк артефакти (съдържат проектни данни)
 benchmark/run_manifest*.json
 benchmark/scoring_sheet_*.xlsx
+benchmark/retrieval_cases.json
+benchmark/retrieval_results*.json
 sealed/

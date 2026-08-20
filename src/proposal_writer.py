@@ -4,13 +4,67 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import anthropic_client, config
-from .section_planner import Section
 from .rag_retriever import RetrievedChunk
+from .section_planner import Section
 
 log = logging.getLogger(__name__)
+
+# A generated section must contain enough prose to be reviewable.  The
+# proportional check catches obviously cut-off responses without requiring a
+# model to hit the approximate page target exactly.
+MIN_SECTION_CHARS = 120
+MIN_TARGET_FRACTION = 0.05
+MAX_MINIMUM_SECTION_CHARS = 800
+
+
+class IncompleteGenerationError(RuntimeError):
+    """Raised when model output is empty, truncated, or implausibly short."""
+
+
+def _reset_response_meta() -> None:
+    """Prevent stale metadata when a test/provider wrapper omits metadata."""
+    anthropic_client.last_meta.update(
+        {
+            "stop_reason": None,
+            "request_id": None,
+            "truncated": False,
+            "model": None,
+            "input_tokens": None,
+            "output_tokens": None,
+        }
+    )
+
+
+def _response_meta() -> dict:
+    """Return a detached, persistable snapshot of provider response metadata."""
+    return {
+        "stop_reason": anthropic_client.last_meta.get("stop_reason"),
+        "request_id": anthropic_client.last_meta.get("request_id"),
+        "truncated": bool(anthropic_client.last_meta.get("truncated")),
+        "model": anthropic_client.last_meta.get("model"),
+        "input_tokens": anthropic_client.last_meta.get("input_tokens"),
+        "output_tokens": anthropic_client.last_meta.get("output_tokens"),
+    }
+
+
+def _validate_section_text(text: str, target_chars: int) -> None:
+    """Reject output that cannot safely be treated as a completed section."""
+    if anthropic_client.last_meta.get("truncated"):
+        raise IncompleteGenerationError(
+            "Writer response reached max_tokens; the section was not saved."
+        )
+    minimum = max(
+        MIN_SECTION_CHARS,
+        min(MAX_MINIMUM_SECTION_CHARS, int(target_chars * MIN_TARGET_FRACTION)),
+    )
+    if len(text.strip()) < minimum:
+        raise IncompleteGenerationError(
+            f"Writer returned only {len(text.strip())} characters; at least "
+            f"{minimum} are required before this section can be completed."
+        )
 
 # Source names may contain commas, so match lazily up to the optional page
 # suffix. Shared with citation_checker.
@@ -86,6 +140,7 @@ def revise_with_patches(
         f"ЗАБЕЛЕЖКИ ОТ REVIEWER:\n{feedback}"
     )
     try:
+        _reset_response_meta()
         raw = anthropic_client.complete(
             system=PATCH_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_content}],
@@ -93,6 +148,9 @@ def revise_with_patches(
             temperature=0.1,
             role="writer",
         )
+        if anthropic_client.last_meta.get("truncated"):
+            log.warning("Patch response was truncated; using a full rewrite")
+            return None
         patches = anthropic_client.extract_json_array(raw)
     except anthropic_client.BudgetExceededError:
         raise
@@ -120,6 +178,10 @@ def revise_with_patches(
         text=new_text,
         sources_used=sources_used,
         placeholder_count=new_text.count(config.CITATION_PLACEHOLDER),
+        response_metadata={
+            **written.response_metadata,
+            "last_patch": _response_meta(),
+        },
     )
 
 
@@ -138,6 +200,7 @@ class WrittenSection:
     text: str
     sources_used: list[str]
     placeholder_count: int
+    response_metadata: dict = field(default_factory=dict)
 
 
 def _format_sources(retrieved: dict[str, list[RetrievedChunk]]) -> str:
@@ -175,7 +238,11 @@ def write_section(
     if requirements:
         user_parts.append(
             "ИЗИСКВАНИЯ ОТ ВЪЗЛОЖИТЕЛЯ, на които този раздел ТРЯБВА да "
-            "отговори (всяко от тях трябва да е адресирано в текста):\n"
+            "отговори (всяко от тях трябва да е адресирано в текста). "
+            "След абзаца, който адресира изискване, добави неговия маркер "
+            "във формат [изискване: R-001]. Маркерът не е доказателство; "
+            "задължителните и оценяваните изисквания трябва да имат и цитат "
+            "към подаден източник в същия абзац:\n"
             + "\n".join(f"- {r}" for r in requirements)
             + "\n\n"
         )
@@ -195,6 +262,7 @@ def write_section(
     else:
         user_parts.append("\n\nНапиши пълния текст на раздела.")
 
+    _reset_response_meta()
     text = anthropic_client.complete(
         system=system,
         messages=[{"role": "user", "content": "".join(user_parts)}],
@@ -202,6 +270,8 @@ def write_section(
         temperature=0.3,
         role="writer",
     ).strip()
+    metadata = _response_meta()
+    _validate_section_text(text, target_chars)
 
     sources_used = sorted({m.group(1).strip() for m in CITATION_RE.finditer(text)})
     placeholder_count = text.count(config.CITATION_PLACEHOLDER)
@@ -214,4 +284,5 @@ def write_section(
         text=text,
         sources_used=sources_used,
         placeholder_count=placeholder_count,
+        response_metadata={"writer": metadata},
     )

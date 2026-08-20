@@ -8,14 +8,19 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from . import config
+from . import config, workflow_state
 
 log = logging.getLogger(__name__)
 
 PAGE_MARKER_RE = re.compile(r"<!-- page: (\d+) -->")
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx"}
+
+
+class ExtractionQualityError(ValueError):
+    """Raised when conversion would silently omit critical document content."""
 
 
 @dataclass
@@ -46,8 +51,13 @@ def pop_warnings() -> list[str]:
 # Conversion to Markdown
 
 
-def pdf_to_markdown(pdf_path: Path, output_dir: Path | None = None) -> Path:
-    """Convert a PDF to Markdown with internal page markers."""
+def pdf_to_markdown(
+    pdf_path: Path,
+    output_dir: Path | None = None,
+    *,
+    strict_extraction: bool = False,
+) -> Path:
+    """Convert a PDF and optionally reject suspiciously incomplete extraction."""
     import pymupdf
 
     output_dir = output_dir or config.PROCESSED_DIR
@@ -69,17 +79,31 @@ def pdf_to_markdown(pdf_path: Path, output_dir: Path | None = None) -> Path:
             parts.append(f"\n<!-- page: {page_num} -->\n")
             parts.append(text)
 
+    if total_pages == 0:
+        raise ExtractionQualityError(f"PDF has no pages: {pdf_path.name}")
+    if total_chars == 0:
+        raise ExtractionQualityError(
+            f"PDF has no extractable text: {pdf_path.name}. Run OCR before indexing."
+        )
+
     # Warn when text extraction indicates a scanned PDF without OCR.
     avg_chars = total_chars / max(total_pages - empty_pages, 1)
-    if total_pages and (
+    incomplete_extraction = total_pages and (
         empty_pages > total_pages / 2
         or avg_chars < config.SCANNED_PDF_MIN_CHARS_PER_PAGE
-    ):
+    )
+    if incomplete_extraction:
         _warnings.append(
             f"⚠️ „{pdf_path.name}“: {empty_pages}/{total_pages} празни страници, "
             f"~{avg_chars:.0f} символа/стр. — вероятно е СКАНИРАН PDF без текстов "
             "слой. Индексиран е само наличният текст; за пълно покритие е нужен OCR."
         )
+        if strict_extraction:
+            raise ExtractionQualityError(
+                f"PDF extraction is critically incomplete for {pdf_path.name}: "
+                f"{empty_pages}/{total_pages} empty pages and about "
+                f"{avg_chars:.0f} characters per non-empty page. Run OCR first."
+            )
 
     out_path.write_text("\n".join(parts), encoding="utf-8")
     log.info("PDF converted to Markdown: %s (%d bytes)", out_path.name, out_path.stat().st_size)
@@ -142,7 +166,35 @@ def xlsx_to_markdown(xlsx_path: Path, output_dir: Path | None = None) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = markdown_path(xlsx_path, output_dir)
 
+    formula_wb = openpyxl.load_workbook(
+        str(xlsx_path), data_only=False, read_only=True
+    )
     wb = openpyxl.load_workbook(str(xlsx_path), data_only=True, read_only=True)
+    missing_formula_cache: list[str] = []
+    for formula_sheet in formula_wb.worksheets:
+        cached_sheet = wb[formula_sheet.title]
+        for row in formula_sheet.iter_rows():
+            for cell in row:
+                if cell.data_type != "f":
+                    continue
+                if cached_sheet[cell.coordinate].value is None:
+                    missing_formula_cache.append(
+                        f"{formula_sheet.title}!{cell.coordinate}"
+                    )
+                    if len(missing_formula_cache) >= 20:
+                        break
+            if len(missing_formula_cache) >= 20:
+                break
+        if len(missing_formula_cache) >= 20:
+            break
+    formula_wb.close()
+    if missing_formula_cache:
+        wb.close()
+        locations = ", ".join(missing_formula_cache)
+        raise ExtractionQualityError(
+            f"XLSX formulas have no cached values in {xlsx_path.name}: {locations}. "
+            "Recalculate and save the workbook before indexing."
+        )
     parts: list[str] = [f"# {xlsx_path.stem}\n"]
 
     for sheet in wb.worksheets:
@@ -163,11 +215,18 @@ def xlsx_to_markdown(xlsx_path: Path, output_dir: Path | None = None) -> Path:
     return out_path
 
 
-def convert_to_markdown(path: Path, output_dir: Path | None = None) -> Path:
+def convert_to_markdown(
+    path: Path,
+    output_dir: Path | None = None,
+    *,
+    strict_extraction: bool = False,
+) -> Path:
     """Dispatch conversion by file extension."""
     ext = path.suffix.lower()
     if ext == ".pdf":
-        return pdf_to_markdown(path, output_dir)
+        return pdf_to_markdown(
+            path, output_dir, strict_extraction=strict_extraction
+        )
     if ext == ".docx":
         return docx_to_markdown(path, output_dir)
     if ext == ".xlsx":
@@ -312,7 +371,7 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return _embedding_fn()(texts)
 
 
-def get_collection(name: str):
+def get_collection(name: str) -> Any:
     return _chroma_client().get_or_create_collection(
         name=name,
         embedding_function=_embedding_fn(),
@@ -321,21 +380,38 @@ def get_collection(name: str):
 
 
 def collection_count(name: str) -> int:
-    """Return a collection count without loading the embedding model."""
+    """Return the usable collection count without loading the embedding model.
+
+    A collection with a persisted non-ready manifest may contain only part of
+    a failed replacement. Treat it as empty until a deterministic rebuild has
+    completed and its expected count has been verified.
+    """
+    manifest = workflow_state.load_index_manifest(name)
+    if manifest is not None and manifest.get("status") != "ready":
+        return 0
     try:
-        return _chroma_client().get_collection(name).count()
+        count = _chroma_client().get_collection(name).count()
     except ValueError:
         return 0
+    if manifest is not None and count != manifest.get("chunk_count"):
+        return 0
+    return count
 
 
-def reset_collection(name: str) -> None:
-    """Recreate a collection and propagate unexpected database errors."""
+def _reset_collection_data(name: str) -> None:
+    """Recreate collection data while preserving any recovery manifest."""
     client = _chroma_client()
     try:
         client.delete_collection(name)
     except ValueError:
         pass
     get_collection(name)
+
+
+def reset_collection(name: str) -> None:
+    """Discard a collection and its durable readiness manifest."""
+    _reset_collection_data(name)
+    workflow_state.clear_index_manifest(name)
 
 
 def _index_chunks(chunks: list[DocChunk], collection_name: str) -> int:
@@ -362,8 +438,116 @@ def _index_chunks(chunks: list[DocChunk], collection_name: str) -> int:
     return len(chunks)
 
 
+def _prepare_paths(
+    paths: list[Path],
+    source_names: list[str] | None,
+    *,
+    strict_extraction: bool = False,
+) -> tuple[list[Path], list[DocChunk], list[str]]:
+    """Convert paths and produce a complete in-memory chunk batch."""
+    if source_names is not None and len(source_names) != len(paths):
+        raise ValueError("source_names must match paths length")
+    labels = source_names or [path.name for path in paths]
+    markdown_paths = [
+        convert_to_markdown(path, strict_extraction=strict_extraction)
+        for path in paths
+    ]
+    chunks = [
+        chunk
+        for md_path, source_name in zip(markdown_paths, labels)
+        for chunk in chunk_markdown(md_path, source_name=source_name)
+    ]
+    if paths and not chunks:
+        names = ", ".join(path.name for path in paths)
+        raise ExtractionQualityError(
+            f"No indexable content was extracted from: {names}"
+        )
+    return markdown_paths, chunks, labels
+
+
+def _index_configuration() -> dict[str, Any]:
+    """Return configuration that determines collection contents and vectors."""
+    return {
+        "embedding_model": config.EMBEDDING_MODEL,
+        "chunk_size_chars": config.CHUNK_SIZE_CHARS,
+        "chunk_overlap_chars": config.CHUNK_OVERLAP_CHARS,
+        "distance": "cosine",
+        "converter_schema": 1,
+    }
+
+
+def replace_index(
+    paths: list[Path],
+    collection_name: str,
+    source_names: list[str] | None = None,
+    *,
+    strict_extraction: bool = False,
+) -> tuple[int, list[Path]]:
+    """Replace an index with durable building/ready recovery semantics.
+
+    Conversion completes before the old collection is touched. Once mutation
+    starts, a ``building`` manifest makes a partial collection unusable. A
+    failed build is emptied and remains non-ready; calling this function again
+    deterministically rebuilds it from the same source hashes.
+    """
+    markdown_paths, chunks, labels = _prepare_paths(
+        paths, source_names, strict_extraction=strict_extraction
+    )
+    unique_chunks = list({(c.source, c.page, c.text): c for c in chunks}.values())
+    sources = [
+        workflow_state.file_record(path, label)
+        for path, label in zip(paths, labels)
+    ]
+    identity = {
+        "schema_version": workflow_state.STATE_SCHEMA_VERSION,
+        "collection": collection_name,
+        "sources": sources,
+        "configuration": _index_configuration(),
+    }
+    manifest: dict[str, Any] = {
+        **identity,
+        "revision": workflow_state.stable_hash(identity),
+        "status": "building",
+        "expected_chunk_count": len(unique_chunks),
+        "chunk_count": None,
+        "last_error": None,
+    }
+    workflow_state.save_index_manifest(collection_name, manifest)
+    _reset_collection_data(collection_name)
+    try:
+        count = _index_chunks(unique_chunks, collection_name)
+        actual_count = _chroma_client().get_collection(collection_name).count()
+        if count != len(unique_chunks) or actual_count != count:
+            raise RuntimeError(
+                f"Index count mismatch for {collection_name}: "
+                f"expected {len(unique_chunks)}, wrote {count}, found {actual_count}"
+            )
+    except Exception as exc:
+        try:
+            _reset_collection_data(collection_name)
+        except Exception:
+            log.exception("Could not empty failed index %s", collection_name)
+        manifest["last_error"] = f"{type(exc).__name__}: {exc}"
+        workflow_state.save_index_manifest(collection_name, manifest)
+        raise
+    manifest.update(status="ready", chunk_count=count, last_error=None)
+    workflow_state.save_index_manifest(collection_name, manifest)
+    log.info(
+        "Replaced %s from %d files (%d chunks, revision %s)",
+        collection_name,
+        len(paths),
+        count,
+        manifest["revision"][:12],
+    )
+    return count, markdown_paths
+
+
 def index_paths(
-    paths: list[Path], collection_name: str, source_names: list[str] | None = None
+    paths: list[Path],
+    collection_name: str,
+    source_names: list[str] | None = None,
+    *,
+    strict_extraction: bool = False,
 ) -> tuple[int, list[Path]]:
     """Convert and index files in one embedding batch.
 
@@ -371,30 +555,37 @@ def index_paths(
     conversion happens before the first database write, so unsupported or
     malformed input cannot leave a partially indexed collection.
     """
-    if source_names is not None and len(source_names) != len(paths):
-        raise ValueError("source_names must match paths length")
-    markdown_paths = [convert_to_markdown(path) for path in paths]
-    chunks = [
-        chunk
-        for path, md_path, source_name in zip(
-            paths, markdown_paths, source_names or [path.name for path in paths]
-        )
-        for chunk in chunk_markdown(md_path, source_name=source_name)
-    ]
+    markdown_paths, chunks, _ = _prepare_paths(
+        paths, source_names, strict_extraction=strict_extraction
+    )
     count = _index_chunks(chunks, collection_name)
     log.info("Indexed %d files into %s (%d chunks)", len(paths), collection_name, count)
     return count, markdown_paths
 
 
 def index_file(
-    path: Path, collection_name: str, source_name: str | None = None
+    path: Path,
+    collection_name: str,
+    source_name: str | None = None,
+    *,
+    strict_extraction: bool = False,
 ) -> int:
     """Convert and index one file."""
-    count, _ = index_paths([path], collection_name, [source_name or path.name])
+    count, _ = index_paths(
+        [path],
+        collection_name,
+        [source_name or path.name],
+        strict_extraction=strict_extraction,
+    )
     return count
 
 
-def index_documents(source_dir: Path, collection_name: str) -> int:
+def index_documents(
+    source_dir: Path,
+    collection_name: str,
+    *,
+    strict_extraction: bool = False,
+) -> int:
     """Recursively index all supported documents in ``source_dir``."""
     paths: list[Path] = []
     source_names: list[str] = []
@@ -404,5 +595,10 @@ def index_documents(source_dir: Path, collection_name: str) -> int:
             source_names.append(path.relative_to(source_dir).as_posix())
     if not paths:
         return 0
-    count, _ = index_paths(paths, collection_name, source_names)
+    count, _ = index_paths(
+        paths,
+        collection_name,
+        source_names,
+        strict_extraction=strict_extraction,
+    )
     return count

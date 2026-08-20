@@ -10,7 +10,7 @@
 Репото съдържа **само кода** — данните (минали оферти, API ключ, индекси) са
 изключени от git и се набавят локално.
 
-1. **Python 3.12+** — от [python.org/downloads](https://www.python.org/downloads/).
+1. **Python 3.14.6** — от [python.org/downloads](https://www.python.org/downloads/).
    При инсталацията сложи отметка **"Add Python to PATH"**.
 
 2. **Изтегли кода** — или `git clone https://github.com/agentsaibuild-boop/technical-proposals.git`,
@@ -19,8 +19,8 @@
 3. **Инсталирай зависимостите** — отвори Command Prompt в папката на проекта:
 
    ```
-   python -m venv .venv
-   .venv\Scripts\pip install -r requirements.txt
+   py -3.14 -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt -c constraints-py314.txt
    ```
 
    (Тегли ~2 GB библиотеки; отнема няколко минути.)
@@ -81,3 +81,22 @@
 | `src/citation_checker.py` | Fresh-context reviewer |
 | `src/export_docx.py` | Финален DOCX |
 | `src/chat_handler.py` | Оркестрация на целия workflow |
+
+# Development verification
+
+The checked Python version is recorded in `.python-version`. Reproduce the
+verified Python 3.14 environment with exact constraints:
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt -c constraints-py314.txt
+```
+
+The offline quality gates make no provider calls and require no API key:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest --cov
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m mypy
+.\.venv\Scripts\python.exe -m pip check
+```

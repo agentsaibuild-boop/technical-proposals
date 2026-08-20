@@ -19,8 +19,15 @@ usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
 # Per-role usage for cost breakdowns.
 usage_by_role: dict[str, dict] = {}
 
-# Metadata from the most recent response (stop reason and request ID).
-last_meta: dict = {"stop_reason": None, "request_id": None, "truncated": False}
+# Persistable metadata from the most recent provider response.
+last_meta: dict = {
+    "stop_reason": None,
+    "request_id": None,
+    "truncated": False,
+    "model": None,
+    "input_tokens": None,
+    "output_tokens": None,
+}
 
 
 class BudgetExceededError(RuntimeError):
@@ -152,6 +159,9 @@ def complete(
         last_meta["stop_reason"] = "end_turn"
         last_meta["request_id"] = "simulated"
         last_meta["truncated"] = False
+        last_meta["model"] = "simulation"
+        last_meta["input_tokens"] = 0
+        last_meta["output_tokens"] = 0
         return simulator.simulate(system, messages, max_tokens)
 
     if config.OPENROUTER_API_KEY:
@@ -174,6 +184,9 @@ def complete(
     last_meta["stop_reason"] = response.stop_reason
     last_meta["request_id"] = getattr(response, "_request_id", None)
     last_meta["truncated"] = response.stop_reason == "max_tokens"
+    last_meta["model"] = model
+    last_meta["input_tokens"] = response.usage.input_tokens
+    last_meta["output_tokens"] = response.usage.output_tokens
     if last_meta["truncated"]:
         log.warning(
             "Отговорът е отрязан по max_tokens=%d (request %s)",
@@ -231,6 +244,9 @@ def _complete_openrouter(
     last_meta["stop_reason"] = choice.get("finish_reason")
     last_meta["request_id"] = data.get("id")
     last_meta["truncated"] = choice.get("finish_reason") == "length"
+    last_meta["model"] = model
+    last_meta["input_tokens"] = int(u.get("prompt_tokens", 0))
+    last_meta["output_tokens"] = int(u.get("completion_tokens", 0))
     if last_meta["truncated"]:
         log.warning("OpenRouter отговорът е отрязан по max_tokens=%d", max_tokens)
     return choice["message"]["content"] or ""
@@ -296,6 +312,32 @@ def _truncate_to_complete(text: str) -> str:
     return text[: last + 1] + "]"
 
 
+def _json_array_candidate(text: str, start: int) -> str:
+    """Return one array without mistaking a bracket inside a string for its end."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return text[start:]
+
+
 def extract_json_array_ex(text: str) -> tuple[list, str]:
     """Extract a JSON array and report the repair method used.
 
@@ -308,8 +350,7 @@ def extract_json_array_ex(text: str) -> tuple[list, str]:
     start = text.find("[")
     if start == -1:
         raise ValueError(f"Няма JSON масив в отговора: {text[:200]!r}")
-    end = text.rfind("]")
-    candidate = text[start : end + 1] if end > start else text[start:]
+    candidate = _json_array_candidate(text, start)
 
     attempts = [
         ("clean", candidate),

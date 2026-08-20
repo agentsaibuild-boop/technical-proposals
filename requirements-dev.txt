@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Offline verification and quality gates. Resolve through constraints-py314.txt.
+hypothesis
+mypy
+pytest
+pytest-cov
+ruff

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -12,6 +13,14 @@ from .storage import delete_if_exists, read_json, write_json
 log = logging.getLogger(__name__)
 
 REQUIREMENT_TYPES = ("mandatory", "scored", "informational")
+
+REQUIREMENT_TAG_RE = re.compile(
+    r"\[изискване:\s*(R-\d+)\s*\]", re.IGNORECASE
+)
+_CITATION_TAG_RE = re.compile(
+    r"\[източник:\s*([^\]]+?)\s*(?:,\s*стр\.\s*(\d+))?\s*\]",
+    re.IGNORECASE,
+)
 
 EXTRACT_SYSTEM_PROMPT = """Ти си експерт по строителни обществени поръчки в България.
 Извлечи ВСИЧКИ изисквания от подадения тръжен документ като атомарни единици.
@@ -61,6 +70,106 @@ class Requirement:
     def covered(self) -> bool:
         """Return whether the plan assigns at least one section."""
         return bool(self.sections)
+
+
+@dataclass
+class RequirementResult:
+    """Trace one planned requirement to generated text and evidence."""
+
+    req_id: str
+    rtype: str
+    addressed: bool
+    evidence: list[str] = field(default_factory=list)
+    reason: str = ""
+
+    @property
+    def fulfilled(self) -> bool:
+        """Return whether this requirement is sufficient for clean export."""
+        if not self.addressed:
+            return False
+        return self.rtype == "informational" or bool(self.evidence)
+
+
+def requirement_context(requirement: Requirement) -> str:
+    """Return exact, provenance-rich context for retrieval and writing."""
+    provenance = ", ".join(
+        value
+        for value in (requirement.source_document, requirement.location)
+        if value
+    )
+    suffix = f" (source: {provenance})" if provenance else ""
+    return (
+        f"{requirement.req_id} [{requirement.rtype}] "
+        f"{requirement.text}{suffix}"
+    )
+
+
+def assess_section_requirements(
+    text: str,
+    requirements: list[Requirement],
+) -> list[RequirementResult]:
+    """Assess explicit requirement markers in sanitized section text.
+
+    The writer is instructed to put a marker in the paragraph that answers a
+    requirement. Mandatory and scored requirements also need at least one
+    citation in that paragraph. Call this after invalid citations have been
+    sanitized so every retained evidence tag has already passed provenance
+    validation.
+    """
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+    results: list[RequirementResult] = []
+    for requirement in requirements:
+        matching = [
+            block
+            for block in blocks
+            if requirement.req_id.upper()
+            in {match.upper() for match in REQUIREMENT_TAG_RE.findall(block)}
+        ]
+        evidence = list(
+            dict.fromkeys(
+                match.group(0)
+                for block in matching
+                for match in _CITATION_TAG_RE.finditer(block)
+            )
+        )
+        substantive = False
+        for block in matching:
+            prose = REQUIREMENT_TAG_RE.sub("", block)
+            prose = _CITATION_TAG_RE.sub("", prose)
+            prose = re.sub(r"^[#*\-\s]+", "", prose).strip()
+            if len(prose) >= 20:
+                substantive = True
+                break
+
+        if not matching:
+            reason = "Липсва маркер за изискването в текста на раздела."
+        elif not substantive:
+            reason = "Маркерът не е придружен от съдържателен отговор."
+        elif requirement.rtype in {"mandatory", "scored"} and not evidence:
+            reason = "Отговорът няма проверим цитат в същия абзац."
+        else:
+            reason = ""
+        results.append(
+            RequirementResult(
+                req_id=requirement.req_id,
+                rtype=requirement.rtype,
+                addressed=substantive,
+                evidence=evidence,
+                reason=reason,
+            )
+        )
+    return results
+
+
+def blocking_requirement_results(
+    results: list[RequirementResult],
+) -> list[RequirementResult]:
+    """Return mandatory or scored results that are not fulfilled."""
+    return [
+        result
+        for result in results
+        if result.rtype in {"mandatory", "scored"} and not result.fulfilled
+    ]
 
 
 def _path() -> Path:

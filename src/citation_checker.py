@@ -39,6 +39,23 @@ class CitationIssue:
     reason: str
 
 
+def _record_review_metadata(
+    written: WrittenSection, error: str | None = None
+) -> None:
+    """Attach a persistable reviewer audit entry to the section."""
+    entry = {
+        "stop_reason": anthropic_client.last_meta.get("stop_reason"),
+        "request_id": anthropic_client.last_meta.get("request_id"),
+        "truncated": bool(anthropic_client.last_meta.get("truncated")),
+        "model": anthropic_client.last_meta.get("model"),
+        "input_tokens": anthropic_client.last_meta.get("input_tokens"),
+        "output_tokens": anthropic_client.last_meta.get("output_tokens"),
+    }
+    if error:
+        entry["error"] = error
+    written.response_metadata.setdefault("reviews", []).append(entry)
+
+
 # ---------------------------------------------------------------------------
 # Layer 1: deterministic validation without an API call.
 # ---------------------------------------------------------------------------
@@ -158,6 +175,18 @@ def review_section(
 ) -> list[CitationIssue]:
     """Review unsupported claims and fail closed on malformed responses."""
     try:
+        # Avoid accepting stale metadata when a provider adapter is replaced
+        # by a thin wrapper that does not populate ``last_meta``.
+        anthropic_client.last_meta.update(
+            {
+                "stop_reason": None,
+                "request_id": None,
+                "truncated": False,
+                "model": None,
+                "input_tokens": None,
+                "output_tokens": None,
+            }
+        )
         raw = anthropic_client.complete(
             system=REVIEWER_SYSTEM_PROMPT,
             messages=[
@@ -177,11 +206,25 @@ def review_section(
     except anthropic_client.BudgetExceededError:
         raise
     except Exception as exc:
+        _record_review_metadata(written, error=str(exc))
         log.error("Reviewer API грешка: %s", exc)
         return [
             CitationIssue(
                 quote=REVIEWER_FAILED_QUOTE,
                 reason=f"Reviewer заявката се провали ({exc}) — разделът не е верифициран",
+            )
+        ]
+
+    _record_review_metadata(written)
+    if anthropic_client.last_meta.get("truncated"):
+        log.warning("Reviewer response was truncated; section is not verified")
+        return [
+            CitationIssue(
+                quote=REVIEWER_FAILED_QUOTE,
+                reason=(
+                    "Отговорът на reviewer-а е отрязан по max_tokens — "
+                    "разделът не е верифициран"
+                ),
             )
         ]
 

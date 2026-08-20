@@ -86,17 +86,44 @@ _COLLECTION_MAP = {
 }
 
 
+def build_section_query(
+    section_title: str,
+    section_brief: str,
+    requirement_contexts: list[str] | None = None,
+) -> str:
+    """Build one embedding query including the section's exact obligations.
+
+    Requirement strings should include their ID, type, source document, and
+    clause/page location when known.  Empty entries are ignored and duplicate
+    entries retain their first occurrence.
+    """
+    base = [section_title.strip(), section_brief.strip()]
+    requirements = list(
+        dict.fromkeys(
+            context.strip()
+            for context in (requirement_contexts or [])
+            if context and context.strip()
+        )
+    )
+    if requirements:
+        base.append("Tender requirements: " + " | ".join(requirements))
+    return ". ".join(part for part in base if part).strip()
+
+
 def retrieve_for_section(
     section_title: str,
     section_brief: str,
     required_sources: list[str] | None = None,
+    requirement_contexts: list[str] | None = None,
 ) -> dict[str, list[RetrievedChunk]]:
     """Retrieve evidence for a planned section.
 
     Empty ``required_sources`` requests all collections. Unknown source names
     are ignored so older or partially generated plans remain usable.
     """
-    query = f"{section_title}. {section_brief}".strip()
+    query = build_section_query(
+        section_title, section_brief, requirement_contexts
+    )
     wanted = list(dict.fromkeys(
         s for s in (required_sources or []) if s in _COLLECTION_MAP
     ))

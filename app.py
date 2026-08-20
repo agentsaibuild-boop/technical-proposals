@@ -93,6 +93,7 @@ with st.sidebar:
                 st.session_state.tender_text = text
                 st.session_state.plan = None
                 st.session_state.reports = None
+                st.session_state.export_path = None
                 show_warnings(warnings)
                 say("assistant", f"Тръжната документация е индексирана ({n} чанка, "
                                  f"{len(paths)} файла). Можеш да генерираш план.")
@@ -113,6 +114,8 @@ with st.sidebar:
             try:
                 paths = chat_handler.save_uploads(schedule_files, "schedule")
                 n, warnings = chat_handler.index_schedule(paths)
+                st.session_state.reports = None
+                st.session_state.export_path = None
                 show_warnings(warnings)
                 st.success(f"{n} чанка индексирани")
             except Exception as exc:
@@ -136,6 +139,8 @@ with st.sidebar:
             try:
                 n_offers, w1 = chat_handler.reindex_archive()
                 n_regs, w2 = chat_handler.reindex_knowledge()
+                st.session_state.reports = None
+                st.session_state.export_path = None
                 show_warnings(w1 + w2)
                 st.success(f"Оферти: {n_offers} чанка · Нормативи: {n_regs} чанка")
             except Exception as exc:
@@ -234,7 +239,18 @@ if st.session_state.tender_text is not None:
                     )
                 if st.button("💾 Запази отговорите", key="save_intake"):
                     intake_mod.save_answers(answers)
-                    st.success("Записани — ще бъдат подадени на планера.")
+                    if st.session_state.plan is not None:
+                        chat_handler.invalidate_writing_state(clear_plan=True)
+                        st.session_state.plan = None
+                        st.session_state.reports = None
+                        st.session_state.export_path = None
+                        st.warning(
+                            "Отговорите променят контекста на плана. Старият "
+                            "план и неговите раздели бяха обезсилени; генерирай "
+                            "нов план."
+                        )
+                    else:
+                        st.success("Записани — ще бъдат подадени на планера.")
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +277,8 @@ if st.session_state.tender_text is not None:
             with st.spinner("Извличане документ по документ..."):
                 try:
                     requirements = chat_handler.run_requirements_extraction()
+                    st.session_state.reports = None
+                    st.session_state.export_path = None
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Грешка: {exc}")
@@ -272,6 +290,8 @@ if st.session_state.tender_text is not None:
                 with st.spinner("Свързване на изисквания с раздели..."):
                     try:
                         chat_handler.map_requirements(st.session_state.plan)
+                        st.session_state.reports = None
+                        st.session_state.export_path = None
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Грешка: {exc}")
@@ -314,6 +334,8 @@ if st.session_state.tender_text is not None:
             with st.spinner("Извличане на факти..."):
                 try:
                     facts = chat_handler.propose_facts()
+                    st.session_state.reports = None
+                    st.session_state.export_path = None
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Грешка: {exc}")
@@ -342,6 +364,9 @@ if st.session_state.tender_text is not None:
                     for _, row in edited.iterrows()
                     if row["Име"] and row["Стойност"]
                 ])
+                chat_handler.invalidate_writing_state()
+                st.session_state.reports = None
+                st.session_state.export_path = None
                 st.success("Записан — одобрените факти влизат в писането.")
 
 
@@ -381,6 +406,7 @@ with col_plan:
                 plan = chat_handler.generate_plan(tender_text)
                 st.session_state.plan = plan
                 st.session_state.reports = None
+                st.session_state.export_path = None
                 total_pages = sum(s.target_pages for s in plan)
                 say("assistant",
                     f"Готов план: **{len(plan)} раздела**, ~{total_pages:.0f} страници. "
@@ -516,6 +542,13 @@ if st.session_state.reports:
                 flags.append(f"🔎 {written.placeholder_count} за проверка")
             if report.warnings:
                 flags.append(f"⚖️ {len(report.warnings)} за приложимост")
+            unmet_requirements = matrix_mod.blocking_requirement_results(
+                report.requirement_results
+            )
+            if unmet_requirements:
+                flags.append(
+                    f"📐 {len(unmet_requirements)} неизпълнени изисквания"
+                )
             suffix = f" ({', '.join(flags)})" if flags else " ✅ верифициран"
             st.markdown(f"**{written.section.index}. {written.section.title}**{suffix}")
             with st.container(border=True):
@@ -525,6 +558,19 @@ if st.session_state.reports:
                                 "минали оферти):**")
                     for w in report.warnings:
                         st.markdown(f"- {w}")
+                if report.requirement_results:
+                    with st.expander(
+                        f"📐 Проверка на изискванията "
+                        f"({sum(r.fulfilled for r in report.requirement_results)}/"
+                        f"{len(report.requirement_results)})"
+                    ):
+                        for result in report.requirement_results:
+                            icon = "✅" if result.fulfilled else "❌"
+                            evidence = ", ".join(result.evidence) or "без доказателство"
+                            st.markdown(
+                                f"{icon} **{result.req_id}** — {evidence}"
+                                + (f" — {result.reason}" if result.reason else "")
+                            )
                 if report.evidence:
                     with st.expander(
                         f"🔍 Доказателства (раздел {written.section.index}) — "
@@ -562,6 +608,7 @@ if prompt := st.chat_input("Питай или дай инструкция..."):
                         st.session_state.tender_text, feedback=prompt
                     )
                     st.session_state.plan = plan
+                    st.session_state.export_path = None
                     response = (f"Планът е обновен: {len(plan)} раздела, "
                                 f"~{sum(s.target_pages for s in plan):.0f} страници.")
                 except Exception as exc:

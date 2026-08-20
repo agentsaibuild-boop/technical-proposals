@@ -1,6 +1,7 @@
 """Tests for the benchmark manifest and scoring workbook."""
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -46,3 +47,54 @@ def test_scoring_sheet_builds_with_claims_sheet(tmp_path, monkeypatch):
         assert "Спестено експертно време" in joined
     finally:
         out.unlink(missing_ok=True)
+
+
+def test_retrieval_cases_validate_and_score_recall_and_mrr(tmp_path):
+    benchmark = _load("retrieval_benchmark")
+    cases = [
+        {
+            "id": "hit",
+            "query": "duration",
+            "collection": "current_tender",
+            "expected": [{"source": "spec.pdf", "page": 7}],
+        },
+        {
+            "id": "miss",
+            "query": "warranty",
+            "collection": "current_tender",
+            "expected": [{"source": "contract.pdf", "page": 2}],
+        },
+    ]
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(cases), encoding="utf-8")
+    assert benchmark.load_cases(path) == cases
+
+    def fake_retrieve(query, _collection, top_k):
+        del top_k
+        if query == "duration":
+            return [
+                benchmark.RetrievedChunk("Other", "other.pdf", 1, 0.9),
+                benchmark.RetrievedChunk("Duration", "spec.pdf", 7, 0.8),
+            ]
+        return [benchmark.RetrievedChunk("No match", "other.pdf", 3, 0.7)]
+
+    result = benchmark.evaluate_cases(cases, retrieve_fn=fake_retrieve)
+
+    assert result["hits"] == 1
+    assert result["recall_at_k"] == 0.5
+    assert result["mrr"] == 0.25
+    assert result["details"][0]["first_relevant_rank"] == 2
+
+
+def test_retrieval_cases_reject_missing_annotations(tmp_path):
+    benchmark = _load("retrieval_benchmark")
+    path = tmp_path / "cases.json"
+    path.write_text('[{"query": "duration", "collection": "tender"}]',
+                    encoding="utf-8")
+
+    try:
+        benchmark.load_cases(path)
+    except ValueError as exc:
+        assert "expected evidence" in str(exc)
+    else:
+        raise AssertionError("missing annotations must fail closed")

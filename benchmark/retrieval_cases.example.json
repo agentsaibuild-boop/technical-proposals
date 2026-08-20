@@ -1,0 +1,15 @@
+[
+  {
+    "id": "mandatory-duration",
+    "query": "R-001 Срок за изпълнение на строителството",
+    "collection": "current_tender",
+    "top_k": 10,
+    "expected": [
+      {
+        "source": "replace-with-real-document.pdf",
+        "page": 1,
+        "contains": "replace with a short expected phrase"
+      }
+    ]
+  }
+]

@@ -31,6 +31,9 @@ def test_openrouter_branch_formats_payload(monkeypatch):
                                       "content": "системен промпт"}
     assert payload["messages"][1]["content"] == "въпрос"
     assert anthropic_client.last_meta["truncated"] is False
+    assert anthropic_client.last_meta["model"] == "test/model:free"
+    assert anthropic_client.last_meta["input_tokens"] == 10
+    assert anthropic_client.last_meta["output_tokens"] == 5
 
 
 def test_openrouter_truncation_flagged(monkeypatch):

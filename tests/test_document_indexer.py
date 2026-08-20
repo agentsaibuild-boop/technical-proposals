@@ -1,5 +1,8 @@
+import pytest
+
 from src.document_indexer import (
     DocChunk,
+    ExtractionQualityError,
     _index_chunks,
     _split_text,
     chunk_markdown,
@@ -140,7 +143,10 @@ def test_index_paths_batches_documents_and_uses_requested_source_names(
         md_path.write_text(text, encoding="utf-8")
         markdown.append(md_path)
 
-    monkeypatch.setattr("src.document_indexer.convert_to_markdown", lambda path: markdown[paths.index(path)])
+    monkeypatch.setattr(
+        "src.document_indexer.convert_to_markdown",
+        lambda path, **_kwargs: markdown[paths.index(path)],
+    )
     indexed = []
     monkeypatch.setattr(
         "src.document_indexer._index_chunks",
@@ -152,3 +158,23 @@ def test_index_paths_batches_documents_and_uses_requested_source_names(
     assert [(chunk.text, chunk.source) for chunk in indexed] == [
         ("One", "first.pdf"), ("Two", "second.pdf"),
     ]
+
+
+def test_index_paths_rejects_zero_chunks_before_opening_collection(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "empty.docx"
+    markdown = tmp_path / "empty.md"
+    markdown.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        "src.document_indexer.convert_to_markdown", lambda _path, **_kwargs: markdown
+    )
+    monkeypatch.setattr(
+        "src.document_indexer._index_chunks",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("index must not be opened for empty content")
+        ),
+    )
+
+    with pytest.raises(ExtractionQualityError, match="No indexable content"):
+        index_paths([source], "test")

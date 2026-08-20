@@ -8,7 +8,6 @@ import re
 import tokenize
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parent.parent
 PYTHON_PATHS = (
     list((ROOT / "src").glob("*.py"))

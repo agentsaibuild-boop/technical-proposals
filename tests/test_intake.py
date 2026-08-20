@@ -1,7 +1,5 @@
 """Offline tests for the Tier 2 intake interview."""
 
-import json
-
 from src import config, intake
 from src.anthropic_client import extract_json_object
 from src.section_planner import build_planner_input

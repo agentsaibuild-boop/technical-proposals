@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -29,6 +30,11 @@ class DocChunk:
     text: str
     source: str
     page: int | None
+    # Диапазон в markdown файла — заедно с hash-а на текста дава непроменлив
+    # идентификатор на доказателството (име+страница не е достатъчно: имена
+    # се преименуват, а страници се разместват при нова редакция).
+    start: int | None = None
+    end: int | None = None
 
 
 # Предупреждения от последните конвертирания (напр. сканирани PDF-и)
@@ -176,49 +182,67 @@ def convert_to_markdown(path: Path, output_dir: Path | None = None) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _split_text(text: str, size: int, overlap: int) -> list[str]:
-    """Разделя текст на чанкове, като предпочита граници на параграфи."""
-    text = text.strip()
-    if len(text) <= size:
-        return [text] if text else []
+def _split_text(text: str, size: int, overlap: int) -> list[tuple[str, int, int]]:
+    """Разделя текст на чанкове, като предпочита граници на параграфи.
 
-    chunks: list[str] = []
+    Returns:
+        [(чанк, начало, край)] — отместванията са в ПОДАДЕНИЯ текст, за да
+        може всеки чанк да се адресира като (файл, hash, диапазон), а не
+        само по име и страница.
+    """
+    lead = len(text) - len(text.lstrip())
+    body = text.strip()
+    if not body:
+        return []
+    if len(body) <= size:
+        return [(body, lead, lead + len(body))]
+
+    chunks: list[tuple[str, int, int]] = []
     start = 0
-    while start < len(text):
-        end = min(start + size, len(text))
-        if end < len(text):
+    while start < len(body):
+        end = min(start + size, len(body))
+        if end < len(body):
             # търси граница на параграф или изречение назад
-            window = text[start:end]
+            window = body[start:end]
             cut = max(window.rfind("\n\n"), window.rfind(". "))
             if cut > size // 2:
                 end = start + cut + 1
-        chunk = text[start:end].strip()
+        raw = body[start:end]
+        pad = len(raw) - len(raw.lstrip())
+        tail = len(raw) - len(raw.rstrip())
+        chunk = raw.strip()
         if chunk:
-            chunks.append(chunk)
-        if end >= len(text):
+            chunks.append((chunk, lead + start + pad, lead + end - tail))
+        if end >= len(body):
             break
         start = max(end - overlap, start + 1)
     return chunks
 
 
 def chunk_markdown(md_path: Path, source_name: str | None = None) -> list[DocChunk]:
-    """Markdown → чанкове с метаданни (източник, страница)."""
+    """Markdown → чанкове с метаданни (източник, страница, диапазон)."""
     source = source_name or md_path.stem
     text = md_path.read_text(encoding="utf-8")
 
-    # разделяне по маркери за страници; текст преди първия маркер → page=None
     chunks: list[DocChunk] = []
-    pieces = PAGE_MARKER_RE.split(text)
-    # pieces = [text0, page1, text1, page2, text2, ...]
     page: int | None = None
-    for i, piece in enumerate(pieces):
-        if i % 2 == 1:
-            page = int(piece)
-            continue
-        for part in _split_text(
+    pos = 0
+
+    def emit(piece: str, base: int, page_no: int | None) -> None:
+        for part, start, end in _split_text(
             piece, config.CHUNK_SIZE_CHARS, config.CHUNK_OVERLAP_CHARS
         ):
-            chunks.append(DocChunk(text=part, source=source, page=page))
+            chunks.append(
+                DocChunk(text=part, source=source, page=page_no,
+                         start=base + start, end=base + end)
+            )
+
+    # текст преди първия маркер → page=None
+    for match in PAGE_MARKER_RE.finditer(text):
+        emit(text[pos : match.start()], pos, page)
+        page = int(match.group(1))
+        pos = match.end()
+    emit(text[pos:], pos, page)
     return chunks
 
 
@@ -235,21 +259,114 @@ def _chroma_client():
     return chromadb.PersistentClient(path=str(config.CHROMA_DIR))
 
 
+def _split_windows(text: str, size: int) -> list[str]:
+    """Разделя текст на прозорци с фиксирана дължина (за вграждане)."""
+    text = text.strip()
+    if not text:
+        return [""]
+    return [text[i : i + size] for i in range(0, len(text), size)] or [""]
+
+
+class WindowedEmbeddingFunction:
+    """Вгражда дълъг чанк на прозорци и усреднява векторите.
+
+    `paraphrase-multilingual-mpnet-base-v2` приема 128 word-piece токена
+    (~350 символа кирилица). Чанкът е 1500 символа — подаден директно, той
+    се отрязва МЪЛЧАЛИВО и ~75% от текста е невидим за търсенето, докато
+    пълният текст пак стига до писаря. Тук чанкът се кодира на прозорци и
+    векторите се усредняват: цялото съдържание участва в търсенето, без да
+    се променя нито размерът на чанка, нито съхраненият текст.
+
+    Заявките са къси и минават през един прозорец — поведението им е
+    непроменено.
+    """
+
+    def __init__(self, base, window: int):
+        self._base = base
+        self._window = window
+
+    # Chroma сериализира името на функцията в конфигурацията на колекцията
+    @staticmethod
+    def name() -> str:
+        return "windowed_sentence_transformer"
+
+    def __call__(self, input):  # noqa: A002 — името е част от Chroma протокола
+        texts = list(input)
+        windows: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for text in texts:
+            parts = _split_windows(text, self._window)
+            spans.append((len(windows), len(windows) + len(parts)))
+            windows.extend(parts)
+
+        vectors = self._base(windows)
+
+        pooled = []
+        for start, end in spans:
+            group = [list(map(float, v)) for v in vectors[start:end]]
+            if len(group) == 1:
+                mean = group[0]
+            else:
+                dim = len(group[0])
+                mean = [sum(v[i] for v in group) / len(group) for i in range(dim)]
+            norm = math.sqrt(sum(x * x for x in mean)) or 1.0
+            pooled.append([x / norm for x in mean])
+        return pooled
+
+
 @lru_cache(maxsize=1)
 def _embedding_fn():
     from chromadb.utils.embedding_functions import (
         SentenceTransformerEmbeddingFunction,
     )
 
-    return SentenceTransformerEmbeddingFunction(model_name=config.EMBEDDING_MODEL)
+    base = SentenceTransformerEmbeddingFunction(model_name=config.EMBEDDING_MODEL)
+    try:
+        limit = base.models[config.EMBEDDING_MODEL].max_seq_length
+        log.info("Embedding модел %s: max_seq_length=%s, прозорец=%d символа",
+                 config.EMBEDDING_MODEL, limit, config.EMBED_WINDOW_CHARS)
+    except Exception:  # различни версии на chromadb крият модела различно
+        pass
+    return WindowedEmbeddingFunction(base, config.EMBED_WINDOW_CHARS)
 
 
 def get_collection(name: str):
     return _chroma_client().get_or_create_collection(
         name=name,
         embedding_function=_embedding_fn(),
-        metadata={"hnsw:space": "cosine"},
+        metadata={
+            "hnsw:space": "cosine",
+            "embedding_version": config.EMBEDDING_VERSION,
+        },
     )
+
+
+def stale_collections() -> list[str]:
+    """Колекции, индексирани с по-стара схема на вграждане.
+
+    Векторите им са несравними с новите — трябва преиндексиране, иначе
+    търсенето мълчаливо връща слаби резултати.
+    """
+    stale: list[str] = []
+    for name in (
+        config.COLLECTION_OFFERS,
+        config.COLLECTION_REGULATIONS,
+        config.COLLECTION_TENDER,
+        config.COLLECTION_SCHEDULE,
+    ):
+        try:
+            col = _chroma_client().get_collection(name)
+        except Exception:
+            continue  # няма такава колекция — няма какво да е остаряло
+        try:
+            if col.count() == 0:
+                continue
+            version = (col.metadata or {}).get("embedding_version")
+        except Exception:
+            continue
+        if version != config.EMBEDDING_VERSION:
+            stale.append(name)
+    return stale
 
 
 def collection_count(name: str) -> int:
@@ -260,6 +377,20 @@ def collection_count(name: str) -> int:
         return 0
 
 
+def _invalidate_lexical_cache() -> None:
+    """Лексикалният индекс на retriever-а е в паметта — при промяна пада.
+
+    Импортът е вътре във функцията: rag_retriever зависи от този модул,
+    обратната зависимост на ниво модул би затворила цикъл.
+    """
+    try:
+        from . import rag_retriever
+
+        rag_retriever.clear_cache()
+    except Exception:  # pragma: no cover — не спира индексирането
+        pass
+
+
 def reset_collection(name: str) -> None:
     """Изтрива и създава наново колекция (за текуща тръжна док./график)."""
     client = _chroma_client()
@@ -268,6 +399,7 @@ def reset_collection(name: str) -> None:
     except Exception:
         pass
     get_collection(name)
+    _invalidate_lexical_cache()
 
 
 def _index_chunks(chunks: list[DocChunk], collection_name: str) -> int:
@@ -285,10 +417,16 @@ def _index_chunks(chunks: list[DocChunk], collection_name: str) -> int:
             ids=ids,
             documents=[c.text for c in part],
             metadatas=[
-                {"source": c.source, "page": c.page if c.page is not None else -1}
+                {
+                    "source": c.source,
+                    "page": c.page if c.page is not None else -1,
+                    "start": c.start if c.start is not None else -1,
+                    "end": c.end if c.end is not None else -1,
+                }
                 for c in part
             ],
         )
+    _invalidate_lexical_cache()
     return len(chunks)
 
 

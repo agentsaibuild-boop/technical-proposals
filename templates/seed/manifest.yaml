@@ -1,0 +1,77 @@
+# Манифест на образеца — структурата на техническото предложение.
+#
+# Източник на истината за ТЕКСТА е templates/obrazec_tp.docx (експертът го
+# редактира в Word). Този манифест описва СТРУКТУРАТА: кой файл влиза, в
+# какъв ред, какви слотове носи и докъде е стигнало писането на всеки блок.
+#
+# status: todo | drafted | expert-approved
+#   todo            — още не е писан
+#   drafted         — написан от AI/асистента, НЕ е одобрен от експерт
+#   expert-approved — човек го е прочел и приел; влиза в оферта без притеснение
+#
+# Първи набор блокове: реконструкция/рехабилитация.
+
+work_type: rekonstrukciya
+title: ТЕХНИЧЕСКО ПРЕДЛОЖЕНИЕ ЗА ИЗПЪЛНЕНИЕ НА ПОРЪЧКАТА
+
+# Нормативните препратки засега са ОБЩИ ("съгласно действащата нормативна
+# уредба"). Когато ЗУТ/Наредба №2/Наредба №3/БДС влязат в knowledge/, се
+# прави отделно минаване, което ги заменя с препратки на ниво член, проверени
+# срещу индекса. Дотогава linter-ът отказва конкретни "чл. N".
+normative_mode: generic
+
+sections:
+  - file: 01_uvod.md
+    title: Увод и обхват на предложението
+    status: drafted
+    slots: [obhvat_obekt]
+
+  - file: 02_organizaciya.md
+    title: Организация на изпълнението на строителството
+    status: drafted
+    slots: [organizaciya_obekt, etapnost_obekt]
+
+  - file: 03_tehnologiya.md
+    title: Технология на изпълнение на видовете СМР
+    status: drafted
+    slots: [tehnologiya_obekt]
+
+  - file: 04_mehanizaciya.md
+    title: Механизация, материали и човешки ресурс
+    status: drafted
+    slots: [mehanizaciya_obekt, personal_obekt]
+
+  - file: 05_kachestvo.md
+    title: Контрол на качеството
+    status: drafted
+    slots: [kachestvo_obekt]
+
+  - file: 06_bezopasnost.md
+    title: Безопасност и здраве при работа
+    status: drafted
+    slots: [bezopasnost_obekt]
+
+  - file: 07_okolna_sreda.md
+    title: Опазване на околната среда и управление на отпадъците
+    status: drafted
+    slots: [okolna_sreda_obekt]
+
+  - file: 08_riskove.md
+    title: Управление на рисковете
+    status: drafted
+    slots: [riskove_obekt]
+
+  - file: 09_komunikaciya.md
+    title: Комуникация и взаимодействие с възложителя
+    status: drafted
+    slots: [komunikaciya_obekt]
+
+  - file: 10_garancii.md
+    title: Гаранционни срокове и гаранционно обслужване
+    status: drafted
+    slots: [garancii_obekt]
+
+  - file: 11_priemane.md
+    title: Завършване, приемане и въвеждане в експлоатация
+    status: drafted
+    slots: [priemane_obekt]

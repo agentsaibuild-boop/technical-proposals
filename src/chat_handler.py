@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -20,13 +21,15 @@ from . import (
     export_docx,
     facts_registry,
     intake,
+    metrics,
     rag_retriever,
     requirements_matrix,
+    template,
 )
 from .anthropic_client import BudgetExceededError
 from .citation_checker import CitationIssue
 from .proposal_writer import WrittenSection, revise_with_patches, write_section
-from .section_planner import Section, plan_proposal
+from .section_planner import Section, plan_proposal, plan_within_slots
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +149,25 @@ def input_status() -> list[str]:
     план и експортните гейтове) — прави липсите ВИДИМИ, преди да се харчи.
     """
     warnings: list[str] = []
+
+    if not template_available():
+        warnings.append(
+            "Няма образец (templates\\obrazec_tp.docx) — документът ще се "
+            "генерира изцяло от AI вместо да се попълва стабилен образец. "
+            "Създай го с `python scripts/seed_template.py`."
+        )
+    else:
+        for problem in template_problems():
+            warnings.append("Образецът: " + problem)
+
+    stale = document_indexer.stale_collections()
+    if stale:
+        warnings.append(
+            "Индекс от по-стара схема на вграждане: "
+            + ", ".join(stale)
+            + ". Векторите са несравними с новите — търсенето връща по-слаби "
+            "резултати БЕЗ да съобщава грешка. Преиндексирай (🔄 и 📥)."
+        )
 
     if document_indexer.collection_count(config.COLLECTION_TENDER) == 0:
         warnings.append(
@@ -317,11 +339,78 @@ def _plan_path() -> Path:
     return config.PROCESSED_DIR / "_plan.json"
 
 
+# ---------------------------------------------------------------------------
+# Образец
+# ---------------------------------------------------------------------------
+
+
+def template_available() -> bool:
+    return config.TEMPLATE_PATH.exists()
+
+
+def load_template():
+    """Отваря образеца. Не се кешира — експертът може да го е сменил в Word."""
+    return template.load(config.TEMPLATE_PATH)
+
+
+def template_problems() -> list[str]:
+    """Проблеми в образеца — показват се, преди да се харчат пари."""
+    if not template_available():
+        return []
+    try:
+        return template.validate(load_template())
+    except template.TemplateError as exc:
+        return [str(exc)]
+
+
+def template_context() -> str | None:
+    """Пълният текст на образеца за писаря (кешираният префикс)."""
+    if not template_available():
+        return None
+    try:
+        return template.boilerplate_text(load_template())
+    except template.TemplateError as exc:
+        log.warning("Образецът не се чете (%s) — пише се без контекст", exc)
+        return None
+
+
+def _uncovered_path() -> Path:
+    config.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    return config.PROCESSED_DIR / "_plan_uncovered.json"
+
+
+def load_uncovered() -> list[str]:
+    """Показатели от методиката, за които планьорът не намери слот."""
+    path = _uncovered_path()
+    if not path.exists():
+        return []
+    try:
+        return list(json.loads(path.read_text(encoding="utf-8")))
+    except Exception:
+        return []
+
+
 def generate_plan(tender_text: str, feedback: str | None = None) -> list[Section]:
-    plan = plan_proposal(
-        tender_text,
-        feedback=feedback,
-        intake_context=intake.build_planner_context(),
+    uncovered: list[str] = []
+    if template_available():
+        # Структурата идва от образеца; планьорът решава само какво влиза в
+        # всеки слот. Така планът не зависи от реда, в който са прочетени
+        # документите — старата причина за нестабилни планове.
+        slots = template.discover_slots(load_template())
+        plan, uncovered = plan_within_slots(
+            slots,
+            tender_text,
+            intake_context=intake.build_planner_context(),
+            feedback=feedback,
+        )
+    else:
+        plan = plan_proposal(
+            tender_text,
+            feedback=feedback,
+            intake_context=intake.build_planner_context(),
+        )
+    _uncovered_path().write_text(
+        json.dumps(uncovered, ensure_ascii=False, indent=1), encoding="utf-8"
     )
     clear_checkpoints()  # нов план → старите checkpoint-и не важат
     _plan_path().write_text(
@@ -377,7 +466,12 @@ def _serialize_evidence(retrieved) -> dict:
     return {
         group: [
             {"source": c.source, "page": c.page, "text": c.text,
-             "score": round(c.score, 3)}
+             "score": round(c.score, 3),
+             # непроменлив адрес на доказателството — преживява преименуване
+             # на файла и разместване на страниците
+             "chunk_id": getattr(c, "chunk_id", ""),
+             "start": getattr(c, "start", None),
+             "end": getattr(c, "end", None)}
             for c in chunks
         ]
         for group, chunks in retrieved.items()
@@ -399,7 +493,13 @@ def write_one_section(section: Section) -> SectionReport:
     section_reqs = requirements_matrix.requirements_for_section(section.index)
     req_texts = [f"[{r.rtype}] {r.text}" for r in section_reqs] or None
 
-    written = write_section(section, retrieved, requirements=req_texts)
+    # целият образец като контекст — писарят вижда какво вече е казано в
+    # документа, вместо да пише раздела на сляпо. Кешира се, затова не се
+    # плаща наново за всеки слот.
+    document_context = template_context() if section.slot_key else None
+
+    written = write_section(section, retrieved, requirements=req_texts,
+                            document_context=document_context)
 
     revisions = 0
     issues = _check(written, retrieved)
@@ -413,6 +513,7 @@ def write_one_section(section: Section) -> SectionReport:
             written = write_section(
                 section, retrieved, previous_text=written.text,
                 feedback=feedback, requirements=req_texts,
+                document_context=document_context,
             )
         revisions += 1
         issues = _check(written, retrieved)
@@ -522,6 +623,7 @@ def write_full_proposal(
         (reports, stop_message) — stop_message е None при пълно завършване,
         иначе обяснение защо процесът е спрян по-рано.
     """
+    started = time.monotonic()
     done = load_checkpoints(plan) if resume else {}
     reports: list[SectionReport] = []
     todo = [s for s in plan if s.index not in done]
@@ -542,7 +644,35 @@ def write_full_proposal(
         progress_cb(len(todo), len(todo), "Готово")
 
     reports = [done[s.index] for s in plan if s.index in done]
+    try:
+        record_metrics(reports, wall_clock_seconds=time.monotonic() - started)
+    except Exception as exc:  # метриките никога не бива да провалят рън
+        log.warning("Метриките не се записаха: %s", exc)
     return reports, stop_message
+
+
+def record_metrics(reports, wall_clock_seconds: float = 0.0):
+    """Сглобява и записва метриките за рън; връща обекта за показване в UI."""
+    boilerplate = None
+    slots_total = 0
+    if template_available():
+        document = load_template()
+        slots = template.discover_slots(document)
+        slots_total = len(slots)
+        # само стабилната част — редовете със слотове не се броят
+        boilerplate = "\n".join(
+            line
+            for line in template.boilerplate_text(document).split("\n")
+            if not line.startswith("[[SLOT:")
+        )
+    result = metrics.collect(
+        reports,
+        boilerplate_text=boilerplate,
+        slots_total=slots_total,
+        wall_clock_seconds=wall_clock_seconds,
+    )
+    metrics.save(result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -556,41 +686,77 @@ def export(
     metadata: dict | None = None,
     mode: str = "draft",
     approved_despite_issues: bool = False,
-) -> Path:
+) -> tuple[Path, list[str]]:
     """Експортира DOCX.
 
-    mode="draft": винаги позволен — воден знак, цитати, приложение с проблеми.
-    mode="clean": цитатите се премахват; БЛОКИРАН при неверифицирани раздели,
-        освен ако потребителят изрично не е одобрил (approved_despite_issues).
+    mode="draft": воден знак, цитати, приложение с проблеми.
+    mode="clean": цитатите се премахват.
+
+    Гейтовете НЕ блокират по подразбиране — неверифицираните раздели и
+    непокритите изисквания се връщат като предупреждения и решението е на
+    човека. С config.STRICT_EXPORT_GATE=1 се връща старото поведение
+    (UnverifiedExportError), за да може гейтът да се включи per клиент.
+
+    Returns:
+        (път до файла, предупреждения за показване)
     """
-    if mode == "clean":
+    warnings: list[str] = []
+
+    if mode == "clean" and not approved_despite_issues:
         unverified = [r for r in reports if not r.verified]
-        if unverified and not approved_despite_issues:
+        if unverified:
             titles = ", ".join(
                 f"{r.written.section.index}. {r.written.section.title}"
                 for r in unverified[:5]
             )
-            raise export_docx.UnverifiedExportError(
-                f"Чист експорт е блокиран: {len(unverified)} неверифицирани "
-                f"раздела ({titles}...). Прегледай ги в работната версия или "
-                "одобри изрично експорта."
+            message = (
+                f"{len(unverified)} неверифицирани раздела ({titles}...). "
+                "Прегледай ги в работната версия."
             )
+            if config.STRICT_EXPORT_GATE:
+                raise export_docx.UnverifiedExportError(
+                    "Чист експорт е блокиран: " + message
+                )
+            warnings.append(message)
+
         # покритие по матрицата на изискванията (ако е правена)
         requirements = requirements_matrix.load()
-        if requirements and not approved_despite_issues:
+        if requirements:
             coverage = requirements_matrix.coverage_report(requirements)
             if coverage.blocks_clean_export:
-                raise export_docx.UnverifiedExportError(
-                    f"Чист експорт е блокиран: изисквания БЕЗ назначен раздел "
-                    f"в плана — {len(coverage.missing_mandatory)} задължителни, "
+                message = (
+                    f"Изисквания БЕЗ назначен раздел в плана — "
+                    f"{len(coverage.missing_mandatory)} задължителни, "
                     f"{len(coverage.missing_scored)} оценявани. Виж матрицата "
-                    "на изискванията, коригирай плана или одобри изрично."
+                    "на изискванията."
                 )
+                if config.STRICT_EXPORT_GATE:
+                    raise export_docx.UnverifiedExportError(
+                        "Чист експорт е блокиран: " + message
+                    )
+                warnings.append(message)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     suffix = "chista" if mode == "clean" else "rabotna"
     out_path = config.OUTPUT_DIR / f"tehnichesko_predlozhenie_{suffix}_{stamp}.docx"
-    return export_docx.export_proposal(
+
+    # По образец, ако разделите са слотове и образецът е налице
+    by_slot = {
+        r.written.section.slot_key: r.written.text
+        for r in reports
+        if r.written.section.slot_key
+    }
+    if by_slot and template_available():
+        path, template_warnings = export_docx.export_from_template(
+            by_slot,
+            config.TEMPLATE_PATH,
+            out_path,
+            mode=mode,
+            reports=reports,
+        )
+        return path, warnings + template_warnings
+
+    path = export_docx.export_proposal(
         [r.written for r in reports],
         out_path,
         title=title,
@@ -598,3 +764,4 @@ def export(
         mode=mode,
         reports=reports,
     )
+    return path, warnings

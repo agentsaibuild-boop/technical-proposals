@@ -18,7 +18,18 @@ log = logging.getLogger(__name__)
 _client: Anthropic | None = None
 
 # Натрупан usage за процеса (сесията)
-usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+usage = {
+    "calls": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_write_tokens": 0,
+    "cache_read_tokens": 0,
+}
+
+# Множители спрямо цената на входен токен при prompt caching:
+# записът в кеша е по-скъп еднократно, четенето — десет пъти по-евтино.
+CACHE_WRITE_MULTIPLIER = 1.25
+CACHE_READ_MULTIPLIER = 0.1
 
 # Usage по роли — за breakdown на разходите (планер/писар/одитор/...)
 usage_by_role: dict[str, dict] = {}
@@ -58,42 +69,71 @@ def resolve_model(role: str) -> str:
     return config.ANTHROPIC_MODEL
 
 
-def _record_usage(role: str, model: str, in_tok: int, out_tok: int) -> None:
+def _record_usage(role: str, model: str, in_tok: int, out_tok: int,
+                  cache_write: int = 0, cache_read: int = 0) -> None:
+    """Записва разхода. Кешираните токени се броят ОТДЕЛНО.
+
+    API-то НЕ ги включва в `input_tokens` — ако не се записват тук, целият
+    кеширан префикс изчезва от сметката и разходът се показва по-нисък,
+    отколкото е (при запис) или по-висок (при четене).
+    """
     usage["calls"] += 1
     usage["input_tokens"] += in_tok
     usage["output_tokens"] += out_tok
+    usage["cache_write_tokens"] += cache_write
+    usage["cache_read_tokens"] += cache_read
     entry = usage_by_role.setdefault(
-        role, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "model": model}
+        role,
+        {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+         "cache_write_tokens": 0, "cache_read_tokens": 0, "model": model},
     )
     entry["calls"] += 1
     entry["input_tokens"] += in_tok
     entry["output_tokens"] += out_tok
+    entry["cache_write_tokens"] = entry.get("cache_write_tokens", 0) + cache_write
+    entry["cache_read_tokens"] = entry.get("cache_read_tokens", 0) + cache_read
     entry["model"] = model
+
+
+def _entry_cost(entry: dict) -> float:
+    p_in, p_out = _prices_for(entry.get("model", ""))
+    return (
+        entry.get("input_tokens", 0) / 1_000_000 * p_in
+        + entry.get("output_tokens", 0) / 1_000_000 * p_out
+        + entry.get("cache_write_tokens", 0) / 1_000_000 * p_in * CACHE_WRITE_MULTIPLIER
+        + entry.get("cache_read_tokens", 0) / 1_000_000 * p_in * CACHE_READ_MULTIPLIER
+    )
 
 
 def estimated_cost() -> float:
     """Приблизителна цена (USD) — по роли, с цените на съответния модел."""
     if usage_by_role:
-        total = 0.0
-        for entry in usage_by_role.values():
-            p_in, p_out = _prices_for(entry.get("model", ""))
-            total += (entry["input_tokens"] / 1_000_000 * p_in
-                      + entry["output_tokens"] / 1_000_000 * p_out)
-        return total
-    return (
-        usage["input_tokens"] / 1_000_000 * config.PRICE_INPUT_PER_MTOK
-        + usage["output_tokens"] / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
-    )
+        return sum(_entry_cost(entry) for entry in usage_by_role.values())
+    return _entry_cost({**usage, "model": config.ANTHROPIC_MODEL})
 
 
 def cost_breakdown() -> dict[str, float]:
     """{роля: USD} за показване в UI."""
-    out: dict[str, float] = {}
-    for role, entry in usage_by_role.items():
-        p_in, p_out = _prices_for(entry.get("model", ""))
-        out[role] = (entry["input_tokens"] / 1_000_000 * p_in
-                     + entry["output_tokens"] / 1_000_000 * p_out)
-    return out
+    return {role: _entry_cost(entry) for role, entry in usage_by_role.items()}
+
+
+def cache_stats() -> dict[str, float]:
+    """Дял на кеширания вход — доказателството, че кешът работи.
+
+    Ако `read` е нула при повтарящ се префикс, някъде в началото на заявката
+    се променя байт (дата, брояч, подредба от речник) и кешът се обезсилва
+    мълчаливо — заявките просто струват десет пъти повече.
+    """
+    read = usage["cache_read_tokens"]
+    write = usage["cache_write_tokens"]
+    fresh = usage["input_tokens"]
+    total = read + write + fresh
+    return {
+        "read_tokens": read,
+        "write_tokens": write,
+        "uncached_tokens": fresh,
+        "read_share": (read / total) if total else 0.0,
+    }
 
 
 def get_client() -> Anthropic:
@@ -105,17 +145,30 @@ def get_client() -> Anthropic:
     return _client
 
 
-def worst_case_call_cost(system: str, messages: list[dict], max_tokens: int) -> float:
+def worst_case_call_cost(system: str, messages: list[dict], max_tokens: int,
+                         cached_chars: int = 0) -> float:
     """Консервативна горна оценка на цената на ЕДНА заявка (USD).
 
     Вход: ~2 символа/токен за кирилица (консервативно); изход: пълният
     max_tokens. Така лимитът е истински таван — една голяма заявка не може
     да го надхвърли, защото се резервира предварително.
+
+    Args:
+        cached_chars: колко от входа се очаква да дойде от кеша. Без това
+            резервът за писар с кеширан образец е ~10 пъти по-голям от
+            реалната цена и бюджетният таван спира писането на средата на
+            рън, който всъщност е евтин.
     """
     input_chars = len(system) + sum(len(str(m.get("content", ""))) for m in messages)
-    est_input_tokens = input_chars / 2
+    cached = max(0, min(cached_chars, input_chars))
+    fresh_tokens = (input_chars - cached) / 2
+    cached_tokens = cached / 2
     return (
-        est_input_tokens / 1_000_000 * config.PRICE_INPUT_PER_MTOK
+        fresh_tokens / 1_000_000 * config.PRICE_INPUT_PER_MTOK
+        # първото извикване ПИШЕ кеша (по-скъпо), следващите четат — резервът
+        # ползва по-скъпия случай
+        + cached_tokens / 1_000_000 * config.PRICE_INPUT_PER_MTOK
+        * CACHE_WRITE_MULTIPLIER
         + max_tokens / 1_000_000 * config.PRICE_OUTPUT_PER_MTOK
     )
 
@@ -126,18 +179,29 @@ def complete(
     max_tokens: int = 4000,
     temperature: float = 0.3,
     role: str = "general",
+    cache_prefix: str | None = None,
+    stream: bool = False,
 ) -> str:
     """Извиква AI и връща текстовия отговор.
 
     Args:
         role: определя модела ("reviewer" → Haiku; останалите → основния)
             и групира разходите за breakdown-а.
+        cache_prefix: стабилната част на system промпта. Подава се като
+            отделен блок с `cache_control` и се препрочита от кеша при всяка
+            следваща заявка със същия префикс — ~10% от цената. Всичко
+            променливо (източници, конкретен раздел) ТРЯБВА да е след него,
+            иначе кешът се обезсилва при всяко извикване.
+        stream: за големи заявки — избягва изтичане на времето и повторното
+            плащане на заявка, която сървърът вече е изпълнил.
 
     Raises:
         BudgetExceededError: ако натрупаната цена + консервативната цена на
             тази заявка би надхвърлила MAX_BUDGET_USD (проверка ПРЕДИ заявката,
             с резерв — лимитът не може да бъде надхвърлен)
     """
+    system_text = (cache_prefix or "") + system
+
     if config.SIMULATION_MODE:
         from . import simulator
 
@@ -145,15 +209,19 @@ def complete(
         last_meta["stop_reason"] = "end_turn"
         last_meta["request_id"] = "simulated"
         last_meta["truncated"] = False
-        return simulator.simulate(system, messages, max_tokens)
+        return simulator.simulate(system_text, messages, max_tokens)
 
     if config.OPENROUTER_API_KEY:
-        return _complete_openrouter(system, messages, max_tokens, temperature,
+        # OpenRouter няма съвместим механизъм за кеширане — префиксът просто
+        # се долепя и се плаща всеки път
+        return _complete_openrouter(system_text, messages, max_tokens, temperature,
                                     role)
 
     model = resolve_model(role)
     cost = estimated_cost()
-    reserve = worst_case_call_cost(system, messages, max_tokens)
+    reserve = worst_case_call_cost(
+        system_text, messages, max_tokens, cached_chars=len(cache_prefix or "")
+    )
     if cost + reserve > config.MAX_BUDGET_USD:
         raise BudgetExceededError(
             f"Бюджетен лимит: изразходвани ~${cost:.2f}, следващата заявка може "
@@ -161,16 +229,36 @@ def complete(
             "Увеличи MAX_BUDGET_USD в .env, за да продължиш."
         )
 
-    response = get_client().messages.create(
-        model=model,
-        system=system,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=temperature,
-    )
+    if cache_prefix:
+        # редът е задължителен: кешираният блок е ПРЪВ и байт-стабилен
+        system_param = [
+            {"type": "text", "text": cache_prefix,
+             "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            {"type": "text", "text": system},
+        ]
+    else:
+        system_param = system
 
-    _record_usage(role, model, response.usage.input_tokens,
-                  response.usage.output_tokens)
+    request = {
+        "model": model,
+        "system": system_param,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if stream:
+        with get_client().messages.stream(**request) as stream_obj:
+            response = stream_obj.get_final_message()
+    else:
+        response = get_client().messages.create(**request)
+
+    _record_usage(
+        role, model,
+        response.usage.input_tokens,
+        response.usage.output_tokens,
+        cache_write=getattr(response.usage, "cache_creation_input_tokens", 0) or 0,
+        cache_read=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
+    )
     last_meta["stop_reason"] = response.stop_reason
     last_meta["request_id"] = getattr(response, "_request_id", None)
     last_meta["truncated"] = response.stop_reason == "max_tokens"

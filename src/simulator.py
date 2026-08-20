@@ -32,6 +32,8 @@ SIM_NOTE = "(симулация — текстът е сглобен от реа
 def simulate(system: str, messages: list[dict], max_tokens: int) -> str:
     """Диспечер по типа на заявката (разпознава се по системния промпт)."""
     user = str(messages[-1].get("content", "")) if messages else ""
+    if "Структурата на техническото предложение е ВЕЧЕ определена" in system:
+        return _slot_plan(user)
     if "генерирай детайлен план" in system:
         return _plan()
     if "експерт редактор" in system:
@@ -77,6 +79,28 @@ def _plan() -> str:
         for i, (title, pages) in enumerate(titles)
     ]
     return json.dumps(items, ensure_ascii=False)
+
+
+_SLOT_LINE_RE = re.compile(
+    r"^- ([a-z0-9_]+) \| отправен обем ([0-9.]+) стр\. \| (.*)$", re.MULTILINE
+)
+
+
+def _slot_plan(user: str) -> str:
+    """Планиране по образец: структурата е дадена, връща се съдържание за нея."""
+    items = []
+    for key, pages, brief in _SLOT_LINE_RE.findall(user):
+        items.append({
+            "slot": key,
+            "brief": f"{brief.strip()} {SIM_NOTE}",
+            "subsections": [
+                f"Подточка 1 за {key}",
+                f"Подточка 2 за {key}",
+            ],
+            "target_pages": float(pages),
+            "required_sources": ["tender", "schedule", "offers"],
+        })
+    return json.dumps({"slots": items, "uncovered": []}, ensure_ascii=False)
 
 
 def _section(user: str) -> str:

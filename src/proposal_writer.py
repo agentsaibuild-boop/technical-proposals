@@ -18,6 +18,23 @@ CITATION_RE = re.compile(
     r"\[източник:\s*([^\]]+?)\s*(?:,\s*стр\.\s*(\d+))?\s*\]"
 )
 
+# Правилата, които важат при попълване на слот в образеца. Влизат в
+# КЕШИРАНИЯ префикс заедно с текста на образеца — затова не съдържат нищо,
+# което се мени от слот на слот.
+TEMPLATE_RULES = """
+РАБОТА С ОБРАЗЕЦА:
+10. По-долу е ПЪЛНИЯТ текст на техническото предложение. Той е стабилна част,
+    написана и одобрена от човек — приемай я за вярна и НЕ я преразказвай
+11. Твоята задача е ЕДИН слот, отбелязан като [[SLOT: ключ]]. Пиши само него
+12. НЕ повтаряй онова, което образецът вече казва — читателят го е прочел
+    няколко реда по-горе. Ако темата е покрита в образеца, добави само
+    конкретното за тази поръчка
+13. НЕ противоречи на образеца. При различие между твоя източник и образеца
+    напиши какво е различното и защо, вместо да го подминеш
+14. Не преповтаряй и съседните слотове — всеки слот покрива своето
+"""
+
+
 WRITER_SYSTEM_PROMPT = f"""Ти си експерт писар на технически предложения за строителни поръчки в България.
 
 КРИТИЧНИ ПРАВИЛА (anti-халюцинация):
@@ -30,12 +47,16 @@ WRITER_SYSTEM_PROMPT = f"""Ти си експерт писар на технич
 7. Не добавяй раздели или подраздели извън тези, които са поискани
 8. Стилът е официален, технически, но четим (не "вода")
 9. Кирилица, български език, термини от ЗУТ/Наредба №2
+"""
 
+# Променливата част — различна за всеки раздел/слот. Стои СЛЕД кешираната
+# част на промпта, иначе кешът се обезсилва при всяко извикване.
+STRUCTURE_TMPL = """
 СТРУКТУРА НА РАЗДЕЛА:
 - Започни с кратко въведение (какво ще се описва)
 - Развий темата с подточки, ако е нужно (## за подзаглавия, - за списъци)
 - Завърши с кратък извод
-- Целеви обем: {{target_pages}} страници (~{{target_chars}} символа)
+- Целеви обем: {target_pages} страници (~{target_chars} символа)
 """
 
 PATCH_SYSTEM_PROMPT = f"""Ти си експерт редактор на технически предложения за строителни поръчки в България.
@@ -166,12 +187,29 @@ def _format_sources(retrieved: dict[str, list[RetrievedChunk]]) -> str:
     return "\n".join(parts)
 
 
+def build_cache_prefix(document_context: str) -> str:
+    """Кешираният префикс: правилата + пълният текст на образеца.
+
+    Байт-стабилен за целия рън и между поръчките — точно затова кешът работи.
+    Всичко, което се мени от слот на слот (целеви обем, източници, brief),
+    стои СЛЕД него.
+    """
+    return (
+        WRITER_SYSTEM_PROMPT
+        + TEMPLATE_RULES
+        + "\n=== ПЪЛЕН ТЕКСТ НА ОБРАЗЕЦА (стабилна част, вече одобрена) ===\n"
+        + document_context
+        + "\n=== КРАЙ НА ОБРАЗЕЦА ===\n"
+    )
+
+
 def write_section(
     section: Section,
     retrieved: dict[str, list[RetrievedChunk]],
     previous_text: str | None = None,
     feedback: str | None = None,
     requirements: list[str] | None = None,
+    document_context: str | None = None,
 ) -> WrittenSection:
     """Пише (или преработва) един раздел от предложението.
 
@@ -181,17 +219,33 @@ def write_section(
         previous_text: При ревизия — предишният текст на раздела
         feedback: При ревизия — забележките от citation_checker
         requirements: Изисквания от матрицата, които разделът ТРЯБВА да покрие
+        document_context: Пълният текст на образеца. Когато е подаден,
+            писарят вижда ЦЕЛИЯ документ, а не само своя раздел — това е
+            поправката за разделите, писани „на сляпо“ един спрямо друг.
+            Подава се като кеширан префикс, затова не оскъпява всеки слот.
 
     Returns:
         WrittenSection с готов текст + метаданни
     """
     target_chars = int(section.target_pages * config.CHARS_PER_PAGE)
-    system = WRITER_SYSTEM_PROMPT.format(
+    structure = STRUCTURE_TMPL.format(
         target_pages=section.target_pages, target_chars=target_chars
     )
+    if document_context:
+        cache_prefix = build_cache_prefix(document_context)
+        system = structure
+    else:
+        cache_prefix = None
+        system = WRITER_SYSTEM_PROMPT + structure
 
+    slot_key = getattr(section, "slot_key", None)
+    heading = (
+        f"СЛОТ [[SLOT: {slot_key}]] — РАЗДЕЛ {section.index}: {section.title}\n"
+        if slot_key
+        else f"РАЗДЕЛ {section.index}: {section.title}\n"
+    )
     user_parts = [
-        f"РАЗДЕЛ {section.index}: {section.title}\n",
+        heading,
         f"BRIEF: {section.brief}\n\n",
     ]
     if requirements:
@@ -223,6 +277,7 @@ def write_section(
         max_tokens=config.WRITER_MAX_TOKENS,
         temperature=0.3,
         role="writer",
+        cache_prefix=cache_prefix,
     ).strip()
 
     sources_used = sorted({m.group(1).strip() for m in CITATION_RE.finditer(text)})

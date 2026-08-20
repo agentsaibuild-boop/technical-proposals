@@ -82,33 +82,53 @@ def test_strip_citations_removes_tags_keeps_placeholder():
     assert "Факт." in out  # интервалът пред точката е почистен
 
 
-def test_clean_export_blocked_when_unverified(tmp_path, monkeypatch):
+def test_unverified_clean_export_warns_but_does_not_block(tmp_path, monkeypatch):
+    """По подразбиране гейтът предупреждава — решението е на човека."""
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
+    monkeypatch.setattr(config, "STRICT_EXPORT_GATE", False)
+    path, warnings = export([_report(verified=False)], mode="clean")
+    assert path.exists()
+    assert any("неверифицирани" in w for w in warnings)
+
+
+def test_strict_gate_still_blocks_when_enabled(tmp_path, monkeypatch):
+    """Гейтът е запазен и се включва обратно per клиент."""
+    monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
+    monkeypatch.setattr(config, "STRICT_EXPORT_GATE", True)
     with pytest.raises(UnverifiedExportError):
         export([_report(verified=False)], mode="clean")
 
 
-def test_clean_export_allowed_with_explicit_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_clean_export_allowed_with_explicit_approval(tmp_path, monkeypatch, strict):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
-    path = export([_report(verified=False)], mode="clean",
-                  approved_despite_issues=True)
+    monkeypatch.setattr(config, "STRICT_EXPORT_GATE", strict)
+    path, warnings = export([_report(verified=False)], mode="clean",
+                            approved_despite_issues=True)
     assert path.exists()
     assert "chista" in path.name
+    assert warnings == []
 
 
-def test_clean_export_allowed_when_all_verified(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_clean_export_clean_when_all_verified(tmp_path, monkeypatch, strict):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
-    path = export([_report(verified=True)], mode="clean")
+    monkeypatch.setattr(config, "STRICT_EXPORT_GATE", strict)
+    path, warnings = export([_report(verified=True)], mode="clean")
     assert path.exists()
+    assert warnings == []
 
 
-def test_draft_export_always_allowed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_draft_export_always_allowed(tmp_path, monkeypatch, strict):
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
-    path = export([_report(verified=False)], mode="draft")
+    monkeypatch.setattr(config, "STRICT_EXPORT_GATE", strict)
+    path, _ = export([_report(verified=False)], mode="draft")
     assert path.exists()
     assert "rabotna" in path.name
 
@@ -118,7 +138,7 @@ def test_clean_docx_contains_no_citation_tags(tmp_path, monkeypatch):
 
     monkeypatch.setattr(config, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(config, "PROCESSED_DIR", tmp_path)
-    path = export([_report(verified=True)], mode="clean")
+    path, _ = export([_report(verified=True)], mode="clean")
     full_text = "\n".join(p.text for p in docx.Document(str(path)).paragraphs)
     assert "[източник:" not in full_text
     assert "[ИЗИСКВА ПРОВЕРКА]" in full_text

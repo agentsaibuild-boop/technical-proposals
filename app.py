@@ -424,6 +424,16 @@ with col_write:
                     f"Неверифицирани раздела: {unverified}. "
                     f"Плейсхолдери {config.CITATION_PLACEHOLDER}: {placeholders}. "
                     "Можеш да експортираш DOCX.")
+            if reports:
+                try:
+                    from src import metrics as _metrics
+
+                    run_metrics = chat_handler.record_metrics(reports)
+                    with st.expander("📊 Метрики на ръна", expanded=True):
+                        for line in _metrics.summary_lines(run_metrics):
+                            st.caption(line)
+                except Exception as exc:
+                    st.caption(f"(метриките не се сглобиха: {exc})")
         except Exception as exc:
             st.error(f"Грешка при писане: {exc}")
 
@@ -442,18 +452,23 @@ with col_export:
     if reports and export_mode == "clean":
         unverified = [r for r in reports if not r.verified]
         if unverified:
-            st.warning(f"{len(unverified)} раздела не са верифицирани — "
-                       "чистият експорт е блокиран.")
+            blocked = " — чистият експорт е блокиран" if config.STRICT_EXPORT_GATE \
+                else ""
+            st.warning(
+                f"{len(unverified)} раздела не са верифицирани{blocked}."
+            )
             approved = st.checkbox(
                 "Прегледах ги и одобрявам експорта въпреки това",
                 key="approve_unverified_export",
             )
     if st.button("Експортирай", use_container_width=True, disabled=not reports):
         try:
-            path = chat_handler.export(
+            path, export_warnings = chat_handler.export(
                 reports, mode=export_mode, approved_despite_issues=approved
             )
             st.session_state.export_path = path
+            for warning in export_warnings:
+                st.warning(warning)
             say("assistant", f"Документът е готов: `{path.name}`")
         except Exception as exc:
             st.error(f"Грешка при експорт: {exc}")

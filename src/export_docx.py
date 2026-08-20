@@ -96,23 +96,38 @@ def _add_title_page(document, title: str, metadata: dict | None, draft: bool) ->
     document.add_page_break()
 
 
+def iter_markdown_blocks(text: str):
+    """Леко-markdown от писаря → [(текст, име на стил)].
+
+    Един разбор, два потребителя: свежият документ (append) и попълването на
+    образеца (вмъкване на място). Стиловете са имената в Word, за да може
+    `insert_paragraph_before` да ги приложи директно.
+    """
+    for raw_line in text.split("\n"):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("### "):
+            yield stripped[4:].strip(), "Heading 3"
+        elif stripped.startswith("## "):
+            yield stripped[3:].strip(), "Heading 2"
+        elif stripped.startswith("# "):
+            yield stripped[2:].strip(), "Heading 2"
+        elif stripped.startswith(("- ", "* ")):
+            yield stripped[2:].strip(), "List Bullet"
+        else:
+            yield stripped, "Normal"
+
+
 def _add_markdown_ish(document, text: str) -> None:
     """Рендерира леко-markdown текст от писаря: ##/### заглавия, - списъци."""
-    for raw_line in text.split("\n"):
-        line = raw_line.rstrip()
-        if not line.strip():
-            continue
-        stripped = line.strip()
-        if stripped.startswith("### "):
-            document.add_heading(stripped[4:].strip(), level=3)
-        elif stripped.startswith("## "):
-            document.add_heading(stripped[3:].strip(), level=2)
-        elif stripped.startswith("# "):
-            document.add_heading(stripped[2:].strip(), level=2)
-        elif stripped.startswith(("- ", "* ")):
-            document.add_paragraph(stripped[2:].strip(), style="List Bullet")
+    for content, style in iter_markdown_blocks(text):
+        if style.startswith("Heading"):
+            document.add_heading(content, level=int(style[-1]))
+        elif style == "Normal":
+            document.add_paragraph(content)
         else:
-            document.add_paragraph(stripped)
+            document.add_paragraph(content, style=style)
 
 
 def _add_issues_annex(document, reports) -> None:
@@ -138,6 +153,53 @@ def _add_issues_annex(document, reports) -> None:
             document.add_paragraph(
                 f"„{issue.quote}“ — {issue.reason}", style="List Bullet"
             )
+
+
+def export_from_template(
+    filled: dict[str, str],
+    template_path: Path,
+    output_path: Path,
+    mode: str = "draft",
+    reports=None,
+) -> tuple[Path, list[str]]:
+    """Попълва образеца и записва резултата.
+
+    За разлика от `export_proposal`, тук документът НЕ се строи наново —
+    отваря се образецът и в него се вмъква само генерираното. Стиловете,
+    таблиците, номерацията и колонтитулите на образеца остават каквито са:
+    отклонение от задължителна форма е риск от отхвърляне, който качеството
+    на текста не компенсира.
+
+    Args:
+        filled: {ключ на слот: генериран текст}
+        mode: "draft" (воден знак + цитати + приложение) или "clean"
+
+    Returns:
+        (път до файла, предупреждения — напр. непопълнени слотове)
+    """
+    from . import template as template_mod
+
+    draft = mode != "clean"
+    document = template_mod.load(template_path)
+
+    problems = template_mod.validate(document)
+
+    prepared = {
+        key: (text if draft else strip_citations(text))
+        for key, text in filled.items()
+    }
+    document, warnings = template_mod.fill(document, prepared)
+
+    if draft:
+        _add_watermark_header(document)
+        if reports:
+            _add_issues_annex(document, reports)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    document.save(str(output_path))
+    log.info("Експортиран DOCX от образец (%s): %s (%d слота)",
+             mode, output_path, len(prepared))
+    return output_path, problems + warnings
 
 
 def export_proposal(

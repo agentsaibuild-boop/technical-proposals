@@ -45,6 +45,7 @@ if "messages" not in st.session_state:
     st.session_state.plan = chat_handler.load_plan()
     st.session_state.reports = None
     st.session_state.export_path = None
+    st.session_state.cover_form_path = None
     if st.session_state.tender_text:
         st.session_state.messages.append({
             "role": "assistant",
@@ -367,6 +368,63 @@ with col_plan:
                 "Поръчката няма такива документи / продължи с наличните",
                 key="confirm_incomplete_tender",
             )
+    # --- Структурата на ТАЗИ поръчка -------------------------------------
+    # Идва от Методиката и Указанията и се различава от поръчка до поръчка
+    # (виж IMPROVEMENTS.md §0), затова се извежда преди плана.
+    if st.button("🧭 Изведи структурата", use_container_width=True,
+                 disabled=not plan_allowed,
+                 help="От Методиката и Указанията — кои раздели трябва да има "
+                      "предложението и кои показатели се оценяват"):
+        with st.spinner("Извеждане на структурата от Методиката и Указанията..."):
+            try:
+                sections, notes = chat_handler.derive_structure(
+                    st.session_state.tender_text
+                )
+                scored = sum(1 for s in sections if s.scored)
+                pages = sum(s.target_pages for s in sections)
+                for note in notes:
+                    st.warning(note)
+                say("assistant",
+                    f"Структура: **{len(sections)} раздела**, ~{pages:.0f} страници, "
+                    f"{scored} оценявани показателя. "
+                    "Следва извличане на дейностите и сглобяване на образеца.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Грешка при извеждане на структурата: {exc}")
+
+    _sections, _ = chat_handler.structure.load()
+    if _sections:
+        if st.button("🧱 Извлечи дейностите", use_container_width=True,
+                     help="От линейния график и КСС — редовете, по които се "
+                          "разгръщат разделите за технология"):
+            with st.spinner("Извличане на дейностите от графика и КСС..."):
+                try:
+                    found = chat_handler.extract_activities()
+                    for gap in chat_handler.activities_mod.gaps(found):
+                        st.warning(gap)
+                    say("assistant",
+                        f"Извлечени **{len(found)} дейности**. Прегледай ги в "
+                        "`processed/_activities.json` — сроковете и ресурсите "
+                        "оттам влизат в документа като ангажимент.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Грешка при извличане на дейностите: {exc}")
+
+        if st.button("🧩 Сглоби образеца", use_container_width=True,
+                     help="Структура + блокове от минали оферти + дейности → "
+                          "работен образец за тази поръчка"):
+            with st.spinner("Сглобяване на работния образец..."):
+                try:
+                    path, slots, warnings = chat_handler.build_working_template()
+                    for warning in warnings:
+                        st.warning(warning)
+                    say("assistant",
+                        f"Готов работен образец: **{slots} слота** "
+                        f"(`{path.name}`). Може да генерираш плана.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Грешка при сглобяване: {exc}")
+
     if st.button("📋 Генерирай план", use_container_width=True,
                  disabled=not plan_allowed):
         tender_text = st.session_state.tender_text
@@ -470,8 +528,34 @@ with col_export:
             for warning in export_warnings:
                 st.warning(warning)
             say("assistant", f"Документът е готов: `{path.name}`")
+
+            # придружаващият образец на възложителя — кратък, но носи
+            # ангажиментите; сверява се със самото предложение
+            try:
+                form_path, form_warnings = chat_handler.export_cover_form(
+                    reports, mode=export_mode
+                )
+                st.session_state.cover_form_path = form_path
+                for warning in form_warnings:
+                    st.warning("Образец: " + warning)
+                say("assistant",
+                    f"Придружаващият образец също е попълнен: `{form_path.name}`")
+            except FileNotFoundError as exc:
+                st.info(str(exc))
+            except Exception as exc:
+                st.warning(f"Придружаващият образец не се попълни: {exc}")
         except Exception as exc:
             st.error(f"Грешка при експорт: {exc}")
+
+if st.session_state.get("cover_form_path"):
+    with open(st.session_state.cover_form_path, "rb") as fh:
+        st.download_button(
+            "⬇️ Свали придружаващия образец (Образец № 1)",
+            data=fh.read(),
+            file_name=st.session_state.cover_form_path.name,
+            mime="application/vnd.openxmlformats-officedocument"
+                 ".wordprocessingml.document",
+        )
 
 if st.session_state.export_path:
     with open(st.session_state.export_path, "rb") as fh:

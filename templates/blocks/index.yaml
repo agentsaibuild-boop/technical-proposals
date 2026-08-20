@@ -1,0 +1,35 @@
+min_tenders: 2
+topics:
+  bezopasnost:
+    blocks: 14
+    chars: 4058
+  grafik:
+    blocks: 54
+    chars: 19554
+  kachestvo:
+    blocks: 186
+    chars: 67079
+  komunikaciya:
+    blocks: 34
+    chars: 10860
+  obshto:
+    blocks: 90
+    chars: 24447
+  okolna_sreda:
+    blocks: 21
+    chars: 5964
+  organizaciya:
+    blocks: 251
+    chars: 80489
+  priemane:
+    blocks: 1
+    chars: 245
+  resursi:
+    blocks: 43
+    chars: 14646
+  riskove:
+    blocks: 22
+    chars: 8525
+  tehnologiya:
+    blocks: 279
+    chars: 96962

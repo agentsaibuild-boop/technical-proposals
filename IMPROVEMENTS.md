@@ -1,8 +1,101 @@
 # IMPROVEMENTS.md — the boilerplate-first rebuild
 
-Design record from the grilling session of 2026-08-18. It supersedes nothing in
+Design record from the grilling session of 2026-08-18, revised 2026-08-20 when the
+archive of submitted proposals arrived. It supersedes nothing in
 [ROADMAP.md](ROADMAP.md); it is the plan for the *next* build, decided question
 by question with the owner. Written in English to match [ONBOARD.md](ONBOARD.md).
+
+**Read §0 first** — it corrects four assumptions in §1–§6 against the real corpus.
+
+---
+
+## 0. Revision 2 — 2026-08-20: the archive arrived and corrected four assumptions
+
+Sections 1–6 below describe the build as delivered in commit `8154a98`. That build
+is sound and stays; but `archive/extracted/` (10 submitted procurements, 7 of them
+with the substantive proposal as editable `.docx`) landed afterwards and showed that
+four of its assumptions were wrong about the real documents. Recorded here rather
+than edited into the text below, so the change is visible.
+
+### 0.1 What the corpus actually shows
+
+Every procurement has **two** technical documents, not one:
+
+| Document | Size | Role |
+|---|---|---|
+| `Образец № 1` / `Образец на ТП` | 2.2–5.2k chars, 35–50 paragraphs, **0 tables**, all `Normal` | The authority's cover form: identity, declarations, the committed deadlines (45/60/180 calendar days), guarantee terms, list of appendices |
+| `Приложение … Предложение за изпълнение` / `Стратегия…` | **575–736k chars (190–245 pages)**, 3.2–7.1k paragraphs, 9–116 tables | The actual proposal — the thing worth generating |
+
+### 0.2 The four corrections
+
+| Assumption in §1–§6 | What the corpus shows |
+|---|---|
+| Document is ~80 pages; the delivered образец targets ~68 | **190–245 pages.** Off by roughly 3× |
+| One stable образец, same skeleton every tender | **Structure differs per tender.** Three distinct top-level schemes across four documents: ВиК Русе (последователност → организация); Казанлък (концепция → последователност → технология по СМР → ресурс → доставки → риск); Иваняне/Миленков (etap-based). The delivered 11-section skeleton matches none |
+| Headings carry `Heading` styles | **No `Heading` styles anywhere.** All `Normal`, numbering typed by hand (`1.`, `1.1.`, `1.1.3.`) |
+| Output is paragraphs; tables are the template's own | **Tables are first-class output and mechanical.** ВиК Русе's 116 tables are overwhelmingly one repeated 6×2 card per activity — `Елемент \| Обезпечаване` with Срок / Работна сила / Механизация. Казанлък uses 40×5 activity→resource matrices |
+
+### 0.3 The useful consequence
+
+The bulk of a real proposal is not prose — it is **the same activity card repeated
+90+ times**, each carrying a duration, a day range, a crew and a machinery list, all
+derivable from the linear schedule and the КСС. So the stable unit drops one level:
+from *a document with 14 slots* to *an activity template instantiated per schedule
+row*. That is more automatable than what was built, not less, and the existing slot
+machinery works unchanged at the finer granularity.
+
+### 0.4 Decisions taken on this revision
+
+| # | Decision | Reasoning |
+|---|---|---|
+| R1 | **Both documents in scope; the Приложение first.** | That is where the 200+ pages are. The cover form is a half-day job, and doing it second keeps its committed deadlines consistent with what the proposal actually says. |
+| R2 | **Section structure derived per tender from Методика + Указания.** | Three schemes in four documents — it cannot be fixed. The committee checks against those documents, so that is where the structure legitimately comes from. Archived schemes remain a fallback when the methodology is vague. |
+| R3 | **Boilerplate distilled from the 7 archived proposals**, replacing most of the authored prose. | That text has already passed committees. The authored 129k stays as the backbone for the general sections it covers; distilled blocks fill the activity-level and technology-specific gaps it does not. |
+| R4 | **Per-activity resource tables generated** from the linear schedule and the КСС. | The single largest volume win (~90 tables in one document), and the source data is structured, so the hallucination risk is low — unlike free prose about the same facts. |
+
+### 0.5 What survives from the delivered build
+
+Untouched: Stage 1 in full (hybrid retrieval, embedder fix, evidence identifiers),
+the caching and cost accounting, the non-blocking gates, and the metrics harness.
+`src/template.py` keeps its fill/validate/`boilerplate_text` logic — it stops reading
+one fixed file and starts reading a per-tender one. `config.TEMPLATE_PATH` is
+referenced in exactly two places (`chat_handler.py:353`, `:752`), so that is a path
+change rather than an architectural one.
+
+What changes: the exporter must emit manual numbering in `Normal` rather than
+`Heading` styles, and must emit tables; the planner must derive a section tree instead
+of reading a fixed one; and the boilerplate becomes a tagged block library plus an
+activity-card template.
+
+### 0.6 Revised sizing
+
+- Cover form (`Образец`): ~½ day.
+- `Приложение`: ~4–6 days — structure derivation, activity instantiation, table
+  emission, house style, block distillation from the archive.
+
+### 0.7 Status — revision 2 delivered
+
+| Piece | Where | State |
+|---|---|---|
+| Block library distilled from the archive | `scripts/distil_blocks.py` → `templates/blocks/` | **996 blocks, 333k chars (~111 pages)**, each recurring in ≥2 procurements and passing the commitment linter. Source documents never leave `archive/` — the script refuses to run if it is not gitignored |
+| Fallback schemes from past proposals | `scripts/extract_schemes.py` → `templates/schemes/` | 7 schemes with real page budgets (192–245 pages) |
+| Per-tender structure | `src/structure.py` | Derived from Методика + Указания; marks scored criteria and `per_activity` sections; falls back to an archived scheme |
+| Activities | `src/activities.py` | Extracted from schedule/КСС with sources; never invents durations or resources; gaps reported to the human |
+| Working template | `src/assembly.py` | Structure + blocks + activities → slot-marked DOCX in `processed/`; one slot per activity for `per_activity` sections |
+| House style + tables | `src/export_docx.py` | Bold `Normal` headings with manual numbering (no `Heading` styles); pipe tables parsed and emitted, inserted at the slot position |
+| Cover form | `src/cover_form.py` | Fills the authority's own file in place; cross-checks its declared deadlines against the proposal text and reports contradictions |
+| Wiring | `src/chat_handler.py`, `app.py` | `template_path()` prefers the per-tender working template; new tender clears structure/activities/template; three new UI actions |
+
+Tests: **145** (127 before this revision). New: `test_per_tender_flow.py` (structure →
+activities → template → plan → write → export → metrics, in simulation), and
+`test_cover_form.py`.
+
+Verified end to end in simulation: 6 derived sections → 6 activities → 12 slots →
+12 sections written → export with **one `Елемент | Обезпечаване` card per
+activity**, no `Heading` styles, citations intact.
+
+Still unverified on this machine: real indexing, the reranker, and a real API run —
+`chromadb` and `sentence-transformers` are not installed here.
 
 ---
 

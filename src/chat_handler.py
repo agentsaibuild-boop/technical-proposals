@@ -15,8 +15,11 @@ from pathlib import Path
 from typing import Callable
 
 from . import (
+    activities as activities_mod,
+    assembly,
     citation_checker,
     config,
+    cover_form,
     document_indexer,
     export_docx,
     facts_registry,
@@ -24,6 +27,7 @@ from . import (
     metrics,
     rag_retriever,
     requirements_matrix,
+    structure,
     template,
 )
 from .anthropic_client import BudgetExceededError
@@ -86,10 +90,16 @@ def index_tender(paths: list[Path]) -> tuple[int, str, list[str]]:
     tender_files_path().write_text(
         json.dumps([p.name for p in paths], ensure_ascii=False), encoding="utf-8"
     )
-    # нова поръчка → интервюто, матрицата и фактите от старата не важат
+    # нова поръчка → интервюто, матрицата, фактите, структурата, дейностите и
+    # работният образец от старата не важат
     intake.clear()
     requirements_matrix.clear()
     facts_registry.clear()
+    structure.clear()
+    activities_mod.clear()
+    working = assembly.working_template_path()
+    if working.exists():
+        working.unlink()
     return total, combined, document_indexer.pop_warnings()
 
 
@@ -150,11 +160,30 @@ def input_status() -> list[str]:
     """
     warnings: list[str] = []
 
+    sections, _structure_notes = structure.load()
+    if not sections:
+        warnings.append(
+            "Структурата не е извеждана за тази поръчка. Тя идва от Методиката "
+            "и Указанията и се различава от поръчка до поръчка — без нея се "
+            "ползва общият образец, който може да не отговаря на изискванията."
+        )
+    elif not assembly.working_template_path().exists():
+        warnings.append(
+            "Структурата е изведена, но работният образец не е сглобен — "
+            "натисни „Сглоби образеца“."
+        )
+
+    if any(s.per_activity for s in sections) and not activities_mod.load():
+        warnings.append(
+            "Има раздели, които се разгръщат по дейности, но дейностите от "
+            "графика/КСС не са извличани — тези раздели ще излязат като един "
+            "общ текст вместо карта на всяка дейност."
+        )
+
     if not template_available():
         warnings.append(
-            "Няма образец (templates\\obrazec_tp.docx) — документът ще се "
-            "генерира изцяло от AI вместо да се попълва стабилен образец. "
-            "Създай го с `python scripts/seed_template.py`."
+            "Няма образец — документът ще се генерира изцяло от AI вместо да "
+            "се попълва стабилен образец."
         )
     else:
         for problem in template_problems():
@@ -344,13 +373,82 @@ def _plan_path() -> Path:
 # ---------------------------------------------------------------------------
 
 
+def template_path() -> Path:
+    """Кой образец се ползва: работният за тази поръчка, иначе общият.
+
+    Работният се сглобява от структурата, изведена за конкретната поръчка
+    (Методика + Указания), от библиотеката блокове и от дейностите по графика.
+    Общият `templates/obrazec_tp.docx` остава като резервен вариант, когато
+    структура още не е извеждана.
+    """
+    working = assembly.working_template_path()
+    return working if working.exists() else config.TEMPLATE_PATH
+
+
 def template_available() -> bool:
-    return config.TEMPLATE_PATH.exists()
+    return template_path().exists()
 
 
 def load_template():
     """Отваря образеца. Не се кешира — експертът може да го е сменил в Word."""
-    return template.load(config.TEMPLATE_PATH)
+    return template.load(template_path())
+
+
+# ---------------------------------------------------------------------------
+# Структура и дейности за конкретната поръчка
+# ---------------------------------------------------------------------------
+
+
+def derive_structure(tender_text: str, feedback: str | None = None):
+    """Извежда структурата от Методиката и Указанията и я записва."""
+    sections, notes = structure.derive(
+        tender_text,
+        intake_context=intake.build_planner_context(),
+        feedback=feedback,
+    )
+    structure.save(sections, notes)
+    return sections, notes
+
+
+def use_scheme(path: Path):
+    """Резервен вариант: структура по схема от подадена оферта."""
+    sections = structure.load_scheme(path)
+    structure.save(sections, [f"Структурата е взета от {path.stem}, "
+                              "не е изведена от документите на тази поръчка."])
+    return sections
+
+
+def extract_activities() -> list[activities_mod.Activity]:
+    """Извлича дейностите от индексирания график/КСС и ги записва."""
+    documents = _load_documents(schedule_files_path())
+    found = activities_mod.extract(documents)
+    activities_mod.save(found)
+    return found
+
+
+def build_working_template() -> tuple[Path, int, list[str]]:
+    """Сглобява работния образец за тази поръчка.
+
+    Returns:
+        (път, брой слотове, предупреждения)
+    """
+    sections, _notes = structure.load()
+    if not sections:
+        raise ValueError(
+            "Няма изведена структура. Първо натисни „Изведи структурата“ — "
+            "тя идва от Методиката и Указанията на тази поръчка."
+        )
+    found = activities_mod.load()
+    warnings = list(activities_mod.gaps(found))
+    if any(s.per_activity for s in sections) and not found:
+        warnings.append(
+            "Има раздели, които се разгръщат по дейности, но дейности не са "
+            "извличани — тези раздели ще получат по един общ слот вместо карта "
+            "на дейност. Извлечи дейностите от графика/КСС."
+        )
+    path, slots = assembly.build_and_save(sections, found)
+    problems = template.validate(template.load(path))
+    return path, slots, warnings + problems
 
 
 def template_problems() -> list[str]:
@@ -372,6 +470,50 @@ def template_context() -> str | None:
     except template.TemplateError as exc:
         log.warning("Образецът не се чете (%s) — пише се без контекст", exc)
         return None
+
+
+def cover_form_source() -> Path | None:
+    """Файлът на възложителя, класифициран като образец на ТП.
+
+    Входното интервю вече го разпознава (клас `obrazec_tp`) — тук само се
+    намира на диска.
+    """
+    result = intake.load_result()
+    names: list[str] = []
+    if result is not None:
+        names = [c.get("file", "") for c in result.classifications
+                 if c.get("class") == "obrazec_tp"]
+    if not names:
+        path = tender_files_path()
+        if path.exists():
+            try:
+                names = [n for n in json.loads(path.read_text(encoding="utf-8"))
+                         if "образец" in n.lower()]
+            except Exception:
+                names = []
+    for name in names:
+        candidate = config.UPLOADS_DIR / "tender" / name
+        if candidate.exists() and candidate.suffix.lower() == ".docx":
+            return candidate
+    return None
+
+
+def export_cover_form(reports=None, mode: str = "draft") -> tuple[Path, list[str]]:
+    """Попълва придружаващия образец и го сверява с предложението."""
+    source = cover_form_source()
+    if source is None:
+        raise FileNotFoundError(
+            "Не намирам образеца на възложителя (.docx) сред качените файлове. "
+            "Качи го в слот 1 и пусни входното интервю."
+        )
+    import docx
+
+    fields = cover_form.find_fields(docx.Document(str(source)))
+    # само ОДОБРЕНИ факти — образецът носи ангажименти
+    approved = [f for f in facts_registry.load() if f.approved]
+    values = cover_form.suggest_values(fields, approved)
+    proposal_text = "\n".join(r.written.text for r in (reports or []))
+    return cover_form.export(source, values, proposal_text=proposal_text, mode=mode)
 
 
 def _uncovered_path() -> Path:
@@ -749,7 +891,7 @@ def export(
     if by_slot and template_available():
         path, template_warnings = export_docx.export_from_template(
             by_slot,
-            config.TEMPLATE_PATH,
+            template_path(),
             out_path,
             mode=mode,
             reports=reports,

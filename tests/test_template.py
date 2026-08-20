@@ -161,7 +161,13 @@ def test_fill_replaces_slot_and_preserves_surroundings():
     assert "Генериран абзац." in texts
     assert "SLOT: org | 1 | Указание" not in texts, "слотът трябва да е премахнат"
     assert "Slot" not in styles, "не бива да остава абзац със стил Slot"
-    assert "Heading 2" in styles and "List Bullet" in styles
+    # домашен стил: заглавията са получер Normal, не стил „Heading“ — в нито
+    # един подаден документ няма Heading стилове (виж IMPROVEMENTS.md §0)
+    assert "Heading 2" not in styles
+    assert "List Bullet" in styles
+    heading = next(p for p in filled.paragraphs if p.text == "Подзаглавие")
+    assert heading.style.name == "Normal"
+    assert all(r.bold for r in heading.runs)
     # съседството е запазено: генерираното е между двата boilerplate абзаца
     assert texts.index("Boilerplate преди.") < texts.index("Генериран абзац.")
     assert texts.index("Генериран абзац.") < texts.index("Boilerplate след.")
@@ -183,12 +189,42 @@ def test_fill_warns_about_unfilled_slot_instead_of_silently_dropping():
 def test_iter_markdown_blocks_maps_styles():
     blocks = list(iter_markdown_blocks("# Едно\n## Две\n### Три\n- точка\nобикновен"))
     assert blocks == [
-        ("Едно", "Heading 2"),
-        ("Две", "Heading 2"),
-        ("Три", "Heading 3"),
+        ("Едно", "Normal"),
+        ("Две", "Normal"),
+        ("Три", "Normal"),
         ("точка", "List Bullet"),
         ("обикновен", "Normal"),
     ]
+
+
+def test_iter_blocks_recognises_pipe_tables():
+    from src.export_docx import iter_blocks
+
+    blocks = list(iter_blocks(
+        "Текст.\n| Елемент | Обезпечаване |\n| --- | --- |\n"
+        "| Срок | 4 календарни дни |\nСлед таблицата."
+    ))
+    kinds = [b.kind for b in blocks]
+    assert kinds == ["para", "table", "para"]
+    assert blocks[1].rows == [["Елемент", "Обезпечаване"],
+                              ["Срок", "4 календарни дни"]]
+
+
+def test_fill_inserts_table_at_the_slot_position():
+    document = _doc()
+    document.add_paragraph("Преди.")
+    _slot(document, "SLOT: org | 1 | Указание")
+    document.add_paragraph("След.")
+
+    filled, warnings = template_mod.fill(document, {
+        "org": "| Елемент | Обезпечаване |\n| --- | --- |\n| Срок | 4 дни |"
+    })
+    assert warnings == []
+    assert len(filled.tables) == 1
+    assert filled.tables[0].cell(1, 0).text == "Срок"
+    # таблицата стои МЕЖДУ двата boilerplate абзаца, а не в края
+    body = [el.tag.split("}")[-1] for el in filled.element.body]
+    assert body.index("tbl") < len(body) - 2
 
 
 # ---------------------------------------------------------------------------

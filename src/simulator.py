@@ -32,6 +32,10 @@ SIM_NOTE = "(симулация — текстът е сглобен от реа
 def simulate(system: str, messages: list[dict], max_tokens: int) -> str:
     """Диспечер по типа на заявката (разпознава се по системния промпт)."""
     user = str(messages[-1].get("content", "")) if messages else ""
+    if "определиш СТРУКТУРАТА" in system:
+        return _structure(user)
+    if "Извлечи ВСИЧКИ дейности" in system:
+        return _activities(user)
     if "Структурата на техническото предложение е ВЕЧЕ определена" in system:
         return _slot_plan(user)
     if "генерирай детайлен план" in system:
@@ -81,6 +85,71 @@ def _plan() -> str:
     return json.dumps(items, ensure_ascii=False)
 
 
+def _structure(user: str) -> str:
+    """Структура в симулация — схемата, срещана най-често в подадените оферти."""
+    scheme = [
+        ("1", "ПРЕДЛОЖЕНИЕ ЗА ТЕХНОЛОГИЧНА ПОСЛЕДОВАТЕЛНОСТ И ПРОДЪЛЖИТЕЛНОСТ",
+         ["tehnologiya", "grafik"], True, 40.0),
+        ("2", "ПРЕДЛОЖЕНИЕ ЗА ОРГАНИЗАЦИЯ НА ДЕЙНОСТИТЕ",
+         ["organizaciya", "resursi"], False, 30.0),
+        ("3", "КОНТРОЛ НА КАЧЕСТВОТО", ["kachestvo"], False, 12.0),
+        ("4", "БЕЗОПАСНОСТ И ЗДРАВЕ ПРИ РАБОТА", ["bezopasnost"], False, 10.0),
+        ("5", "ОПАЗВАНЕ НА ОКОЛНАТА СРЕДА", ["okolna_sreda"], False, 8.0),
+        ("6", "УПРАВЛЕНИЕ НА РИСКА", ["riskove"], False, 12.0),
+    ]
+    sections = [
+        {
+            "number": number,
+            "title": title,
+            "brief": f"Съдържание на раздела за тази поръчка {SIM_NOTE}.",
+            "target_pages": pages,
+            "scored": number in ("1", "6"),
+            "criterion": "Показател по методиката" if number in ("1", "6") else "",
+            "topics": topics,
+            "per_activity": per_activity,
+            "source": f"симулация {SIM_NOTE}",
+        }
+        for number, title, topics, per_activity, pages in scheme
+    ]
+    return json.dumps({"sections": sections, "notes": []}, ensure_ascii=False)
+
+
+_ACTIVITY_RE = re.compile(
+    r"^\s*(?:\d+[.)]\s*)?([А-ЯA-Z][^\n]{8,120})$", re.MULTILINE
+)
+
+
+def _activities(user: str) -> str:
+    """Дейности в симулация — извеждат се от редовете на подадения текст."""
+    body = user.split("===", 2)[-1]
+    names: list[str] = []
+    for match in _ACTIVITY_RE.finditer(body):
+        name = " ".join(match.group(1).split())
+        if name not in names:
+            names.append(name)
+        if len(names) >= 8:
+            break
+    if not names:
+        names = [f"Симулирана дейност {i}" for i in range(1, 4)]
+
+    day = 1
+    items = []
+    for i, name in enumerate(names, start=1):
+        duration = 3 + (i % 4)
+        items.append({
+            "name": name,
+            "stage": "",
+            "duration_days": f"{duration} календарни дни",
+            "day_range": f"от ден {day} до ден {day + duration - 1}",
+            "quantity": "",
+            "crew": ["Технически ръководител", "Работна група"],
+            "machinery": ["Багер универсален"],
+            "source": f"симулация {SIM_NOTE}",
+        })
+        day += duration
+    return json.dumps(items, ensure_ascii=False)
+
+
 _SLOT_LINE_RE = re.compile(
     r"^- ([a-z0-9_]+) \| отправен обем ([0-9.]+) стр\. \| (.*)$", re.MULTILINE
 )
@@ -117,8 +186,36 @@ def _section(user: str) -> str:
     parts.append(
         f"Конкретна стойност без наличен източник: {config.CITATION_PLACEHOLDER}."
     )
+    # Когато слотът иска карта на дейност, симулацията също я произвежда —
+    # иначе репетицията не проверява рендерирането на таблици, а в реалните
+    # документи те са по-голямата част от обема (виж IMPROVEMENTS.md §0).
+    if "Елемент | Обезпечаване" in user:
+        parts.append(_activity_card(user))
     parts.append("## Заключение\n\nСимулационно заключение на раздела.")
     return "\n\n".join(parts)
+
+
+_DURATION_IN_BRIEF_RE = re.compile(r"Срокът по графика е ([^—\n]+?)\s*—")
+_QUANTITY_IN_BRIEF_RE = re.compile(r"Количество по КСС:\s*([^.\n]+)\.")
+
+
+def _activity_card(user: str) -> str:
+    """Таблицата `Елемент | Обезпечаване` — от стойностите в самото указание."""
+    duration = _DURATION_IN_BRIEF_RE.search(user)
+    quantity = _QUANTITY_IN_BRIEF_RE.search(user)
+    rows = [
+        ("Срок", " ".join(duration.group(1).split()) if duration
+         else config.CITATION_PLACEHOLDER),
+    ]
+    if quantity:
+        rows.append(("Количество", " ".join(quantity.group(1).split())))
+    rows += [
+        ("Работна сила", "Технически ръководител; работна група"),
+        ("Механизация и оборудване", "Багер универсален"),
+    ]
+    lines = ["| Елемент | Обезпечаване |", "| --- | --- |"]
+    lines += [f"| {name} | {value} |" for name, value in rows]
+    return "\n".join(lines)
 
 
 def _intake(user: str) -> str:

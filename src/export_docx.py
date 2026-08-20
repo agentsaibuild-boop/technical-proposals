@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
@@ -96,38 +97,151 @@ def _add_title_page(document, title: str, metadata: dict | None, draft: bool) ->
     document.add_page_break()
 
 
-def iter_markdown_blocks(text: str):
-    """Леко-markdown от писаря → [(текст, име на стил)].
+@dataclass
+class Block:
+    """Единица съдържание от писаря, готова за поставяне в документа."""
 
-    Един разбор, два потребителя: свежият документ (append) и попълването на
-    образеца (вмъкване на място). Стиловете са имената в Word, за да може
-    `insert_paragraph_before` да ги приложи директно.
+    kind: str  # "heading" | "para" | "bullet" | "table"
+    text: str = ""
+    level: int = 2
+    rows: list[list[str]] = field(default_factory=list)
+
+
+_TABLE_ROW_RE = re.compile(r"^\|(.+)\|$")
+_TABLE_SEP_RE = re.compile(r"^[\s|:-]+$")
+
+
+def _split_row(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def iter_blocks(text: str):
+    """Леко-markdown от писаря → типизирани блокове.
+
+    Освен заглавия, абзаци и списъци разпознава и таблици с тръби:
+
+        | Елемент | Обезпечаване |
+        | --- | --- |
+        | Срок | 4 календарни дни |
+
+    Таблиците не са украса — в подадените оферти по една такава карта
+    придружава ВСЯКА дейност (виж IMPROVEMENTS.md §0), затова писарят трябва
+    да може да ги произвежда.
     """
-    for raw_line in text.split("\n"):
-        stripped = raw_line.strip()
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
         if not stripped:
+            i += 1
             continue
+
+        if _TABLE_ROW_RE.match(stripped):
+            rows: list[list[str]] = []
+            while i < len(lines) and _TABLE_ROW_RE.match(lines[i].strip()):
+                row = lines[i].strip()
+                if not _TABLE_SEP_RE.match(row):  # разделителят на markdown
+                    rows.append(_split_row(row))
+                i += 1
+            if rows:
+                width = max(len(r) for r in rows)
+                rows = [r + [""] * (width - len(r)) for r in rows]
+                yield Block(kind="table", rows=rows)
+            continue
+
         if stripped.startswith("### "):
-            yield stripped[4:].strip(), "Heading 3"
+            yield Block(kind="heading", text=stripped[4:].strip(), level=3)
         elif stripped.startswith("## "):
-            yield stripped[3:].strip(), "Heading 2"
+            yield Block(kind="heading", text=stripped[3:].strip(), level=2)
         elif stripped.startswith("# "):
-            yield stripped[2:].strip(), "Heading 2"
+            yield Block(kind="heading", text=stripped[2:].strip(), level=1)
         elif stripped.startswith(("- ", "* ")):
-            yield stripped[2:].strip(), "List Bullet"
+            yield Block(kind="bullet", text=stripped[2:].strip())
         else:
-            yield stripped, "Normal"
+            yield Block(kind="para", text=stripped)
+        i += 1
+
+
+def iter_markdown_blocks(text: str):
+    """Съвместимост: (текст, име на стил) за пътищата, които не ползват таблици."""
+    for block in iter_blocks(text):
+        if block.kind == "table":
+            for row in block.rows:
+                yield " | ".join(row), "Normal"
+        elif block.kind == "heading":
+            yield block.text, "Normal"
+        elif block.kind == "bullet":
+            yield block.text, "List Bullet"
+        else:
+            yield block.text, "Normal"
+
+
+def _style_heading(paragraph, level: int) -> None:
+    """Заглавие в домашния стил: получер `Normal`, не стил „Heading".
+
+    В нито един от подадените документи няма стил Heading — номерацията е
+    ръчна („1.", „1.1.", „1.1.3."), а стилът е Normal. Комисията чете точно
+    такъв документ и отклонението от него е излишен риск.
+    """
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt
+
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    fmt = paragraph.paragraph_format
+    fmt.space_before = Pt(10 if level <= 2 else 6)
+    fmt.space_after = Pt(4)
+    for run in paragraph.runs:
+        run.bold = True
+        if level == 1:
+            run.font.size = Pt(13)
+
+
+def _fill_table(table, rows: list[list[str]]) -> None:
+    table.style = "Table Grid"
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            cell = table.cell(r, c)
+            cell.text = value
+            if r == 0:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        run.bold = True
+
+
+def render_blocks(document, text: str, insert_before=None) -> None:
+    """Рендерира текста на писаря в документа — в края или на дадено място.
+
+    `insert_before` е абзац (обикновено слот): всичко се вмъква пред него, с
+    което се запазва обкръжението на образеца.
+    """
+    for block in iter_blocks(text):
+        if block.kind == "table":
+            if not block.rows:
+                continue
+            table = document.add_table(rows=len(block.rows),
+                                       cols=len(block.rows[0]))
+            _fill_table(table, block.rows)
+            if insert_before is not None:
+                insert_before._p.addprevious(table._tbl)
+            # празен абзац след таблица — иначе две съседни таблици се сливат
+            spacer = (insert_before.insert_paragraph_before("")
+                      if insert_before is not None else document.add_paragraph(""))
+            del spacer
+            continue
+
+        style = "List Bullet" if block.kind == "bullet" else None
+        if insert_before is not None:
+            paragraph = insert_before.insert_paragraph_before(block.text,
+                                                              style=style)
+        else:
+            paragraph = document.add_paragraph(block.text, style=style)
+        if block.kind == "heading":
+            _style_heading(paragraph, block.level)
 
 
 def _add_markdown_ish(document, text: str) -> None:
-    """Рендерира леко-markdown текст от писаря: ##/### заглавия, - списъци."""
-    for content, style in iter_markdown_blocks(text):
-        if style.startswith("Heading"):
-            document.add_heading(content, level=int(style[-1]))
-        elif style == "Normal":
-            document.add_paragraph(content)
-        else:
-            document.add_paragraph(content, style=style)
+    """Рендерира леко-markdown текст от писаря в края на документа."""
+    render_blocks(document, text)
 
 
 def _add_issues_annex(document, reports) -> None:

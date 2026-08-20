@@ -235,7 +235,7 @@ def fill(document, filled: dict[str, str]) -> tuple[object, list[str]]:
     Returns:
         (документът, предупреждения за непопълнени слотове)
     """
-    from .export_docx import iter_markdown_blocks
+    from .export_docx import render_blocks
 
     warnings: list[str] = []
     # обхожда се копие: списъкът с абзаци се променя при вмъкване
@@ -255,8 +255,7 @@ def fill(document, filled: dict[str, str]) -> tuple[object, list[str]]:
             )
             continue
 
-        for content, style in iter_markdown_blocks(text):
-            paragraph.insert_paragraph_before(content, style=style)
+        render_blocks(document, text, insert_before=paragraph)
         _remove(paragraph)
 
     return document, warnings
